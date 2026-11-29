@@ -25,6 +25,7 @@ import { DEFAULT_POOLS, POOL_PROVIDER, RoutingLedger, normalizePools } from './l
 import { createPoolStatus } from './lib/hub/pool-status.js'
 import { loadRegistry } from './lib/hub/registry.js'
 import { forecastFull, planUtilizationOf } from './lib/usage.js'
+import { ALERT_EVENTS, DEFAULT_MIN_INTERVAL_MINUTES, createNotifier } from './lib/alerts.js'
 
 const { LlmAdapter, LlmError, attributionHeaders } = dshLlm
 /** Optional in older runtimes; text-only pool members get image placeholders through it. */
@@ -88,8 +89,9 @@ export const Config = z.object({
   pools: z.array(z.object({
     id: z.string().description('Model id under the pool route, for example "auto".'),
     name: z.string().default('').description('Display name in the model picker.'),
-    members: z.array(z.string()).description('Ordered "provider/model" entries; any registered harness route may be a member.'),
-    routing: z.union([z.const('balanced'), z.const('fastest'), z.const('cheapest'), z.const('quota')]).description('Member ordering policy once health/latency signals exist; balanced is the default.')
+    members: z.array(z.string()).description('Ordered "provider/model" entries; any registered harness route may be a member. "provider@slot/model" pins a subscription member to one named account of yours.'),
+    routing: z.union([z.const('balanced'), z.const('fastest'), z.const('cheapest'), z.const('quota'), z.const('cheapest-adequate')]).description('Member ordering policy once health/latency signals exist; balanced is the default. cheapest-adequate orders available members by estimated list-price cost per call, subscriptions with plan room counting as 0.'),
+    monthlyCapUsd: z.number().description('Optional monthly budget in USD for members billed to an API key; once their list-price value this month reaches it, they are only the last resort.')
   })).default(DEFAULT_POOLS.map(pool => ({ id: pool.id, name: pool.name, members: [...pool.members] })))
     .description('Failover pools. Members without a credential or route are skipped.'),
   claudeThinkingDisplay: z.union([z.const('summarized'), z.const('omitted')]).default('summarized')
@@ -105,7 +107,18 @@ export const Config = z.object({
   edition: z.union([z.const('private'), z.const('public')]).default('private')
     .description('Edition. The public value ships without the Claude subscription route; a row can narrow a private build to public but never the other way.'),
   roiExtraProviders: z.array(z.string()).default([])
-    .description('Further route ids to count on the ROI card besides the subscriptions (anthropic, xai, openai).')
+    .description('Further route ids to count on the ROI card besides the subscriptions (anthropic, xai, openai).'),
+  alerts: z.object({
+    url: z.string().default('')
+      .description('ntfy topic URL or generic webhook that receives a POST when a route locks; empty = off (DSH_NTFY_URL applies then).'),
+    token: z.string().default('')
+      .description('Credential ref name of the bearer token (resolved like API key refs), never the token itself; empty = no Authorization header.'),
+    minIntervalMinutes: z.number().default(DEFAULT_MIN_INTERVAL_MINUTES)
+      .description('Minimum minutes between two alerts for the same event and provider/pool.'),
+    events: z.array(z.union([z.const('quota'), z.const('blocked'), z.const('auth'), z.const('pool-exhausted')])).default([...ALERT_EVENTS])
+      .description('Which events are sent: quota (plan window spent), blocked (account-level block), auth (sign-in needed), pool-exhausted.')
+  }).default({ url: '', token: '', minIntervalMinutes: DEFAULT_MIN_INTERVAL_MINUTES, events: [...ALERT_EVENTS] })
+    .description('Optional push alerts when a route locks. Messages carry provider/pool, model, window, reset time and error code only.')
 })
 
 /** How often the same plan-usage warning may repeat in the log. */
@@ -235,15 +248,40 @@ export async function apply(ctx, config = {}) {
   // Named accounts are stored beside the default grant; the index decides which
   // slot a provider reads. Without it the store behaves as before.
   const accounts = createAccountIndex(accountsPath(process.env.DSH_HOME || join(homedir(), '.dsh')))
-  const store = new GrantStore({ records, accounts })
+  const keys = createKeySource({ credentials: ctx.credentials, toRef: credentialRef })
+  // Push alerts when a route locks; off unless a target URL is configured.
+  const notifier = createNotifier({
+    config: config?.alerts,
+    resolveToken: async (ref) => (await keys.resolve(ref))?.value,
+    log: (message) => ctx.logger?.warn?.(message)
+  })
   const usage = createUsageTracker()
+  /** A spent plan window gets its window name and reset time from the last reading. */
+  const raiseAlert = (/** @type {any} */ event) => {
+    if (event?.type === 'quota') {
+      const seen = usage.get(event.provider)
+      const window = seen?.windows?.[0]?.window
+      const resetAt = seen?.resetAt || (Number.isFinite(event.retryAfterMs) ? Date.now() + event.retryAfterMs : undefined)
+      return notifier.notify({ ...event, ...(window ? { window } : {}), ...(resetAt ? { resetAt } : {}) })
+    }
+    return notifier.notify(event)
+  }
+  const store = new GrantStore({ records, accounts, onAlert: raiseAlert })
   // API list-price value of what each subscription served this month.
   const roi = createRoiLedger({ path: roiPath() })
   void roi.load()
   // Only subscriptions (and routes the user lists) belong on the ROI card.
   const roiProviders = new Set(['anthropic', 'xai', 'openai', ...((config?.roiExtraProviders || []).filter(id => typeof id === 'string'))])
+  // Calls paid by an API key are kept as well, so a pool's monthlyCapUsd can be
+  // held against them; the ROI card still lists roiProviders only.
   const recordUsage = (provider, model, used, extra) => {
-    if (roiProviders.has(provider)) roi.record(provider, model, used, extra)
+    let billing
+    try {
+      billing = hub && typeof hub.billingOf === 'function' ? hub.billingOf({ provider }) : undefined
+    } catch {
+      billing = undefined
+    }
+    if (roiProviders.has(provider) || billing === 'api') roi.record(provider, model, used, billing ? { ...extra, billing } : extra)
   }
   ctx.effect?.(() => () => { void roi.flush() })
   /** Last plan headers each provider answered with, recorded for the cockpit. */
@@ -316,7 +354,6 @@ export async function apply(ctx, config = {}) {
   }
 
   const useLegacy = config?.routes === 'legacy'
-  const keys = createKeySource({ credentials: ctx.credentials, toRef: credentialRef })
   const { pools, issues: poolIssues } = config?.pool?.enabled === false
     ? { pools: [], issues: [] }
     : normalizePools(config?.pools ?? DEFAULT_POOLS.map(pool => ({ ...pool, members: [...pool.members] })))
@@ -405,6 +442,10 @@ export async function apply(ctx, config = {}) {
           failureRate: (provider) => failureRateOf(provider)
         },
         decisions: routingLedger,
+        onAlert: raiseAlert,
+        // A route whose key resolves bills that key even when it has a preset.
+        isKeyed: (id) => liveKeyed.has(id),
+        apiSpendUsd: (providers) => roi.apiSpendUsd(providers),
         onPoolEvent: (pool, event) => {
           const changed = poolStatus.record(pool, event)
           if (event.type === 'served') {
@@ -585,8 +626,21 @@ export async function apply(ctx, config = {}) {
   // failure is a no-op, so the sweep costs one record read per provider.
   ctx.effect(() => {
     const providers = enabledProviders(config)
+    // Accounts that pool members pin are renewed as well; the active account
+    // of each provider is already covered by the plain pass.
+    /** @type {Array<{ provider: string, slot: string }>} */
+    const pinned = []
+    for (const pool of pools) {
+      for (const member of pool.members) {
+        if (!member.slot || pinned.some(entry => entry.provider === member.provider && entry.slot === member.slot)) continue
+        const descriptor = hubRegistry.descriptors.find(entry => entry.id === member.provider)
+        const provider = descriptor?.preset?.provider
+        if (provider && providers.includes(provider)) pinned.push({ provider, slot: member.slot })
+      }
+    }
     const timer = setInterval(() => {
       for (const provider of providers) void store.refreshSoon(provider)
+      for (const entry of pinned) void store.refreshSoon(entry.provider, { slot: entry.slot })
     }, REFRESH_SOON_INTERVAL_MS)
     timer.unref?.()
     return () => clearInterval(timer)
@@ -623,11 +677,15 @@ export async function apply(ctx, config = {}) {
   })))
   /** @param {any} status */
   function withRoi(status) {
+    let next = status
     try {
-      return { ...status, roi: roi.summary(config?.planPrices || {}) }
+      const summary = roi.summary(config?.planPrices || {})
+      next = { ...next, roi: { ...summary, providers: summary.providers.filter(entry => roiProviders.has(entry.provider)) } }
     } catch {
-      return status
+      // the ROI card stays out of this snapshot
     }
+    // Enabled flag, target host, last send and last error code; never the URL path or token.
+    return { ...next, alerts: notifier.status() }
   }
   const actions = {
     async recheck() {

@@ -38,7 +38,8 @@ policy.
 
 ## The cockpit page and slots
 
-`client.js` is one Web module with three visible parts:
+`client.js` is one Web module, built from `lib/cockpit/ui/*.js` by
+`scripts/build-client.mjs`, with three visible parts:
 
 - provider cards (key state, sign-in, Doctor, reset cooldowns),
 - the pool chain and plan quota bars, plus the ROI card with cache hit rate,
@@ -65,9 +66,9 @@ enforces 90 % lines and 80 % branches, and `npm run build:public` produces the
 public edition without the Claude subscription route and its identity; the build
 rewrites that edition's README and refuses a copy that still carries the private
 install example, `link:`, `Claude Pro/Max` or `verified end to end`. `npm run
-typecheck` is a narrow local check: it compiles four hand-picked modules
+typecheck` is a narrow local check: it compiles five hand-picked modules
 (`lib/cockpit/roi.js`, `lib/cockpit/prices.js`, `lib/cockpit/turns.js`,
-`lib/hub/pool.js`) against a locally installed TypeScript 5.9 through
+`lib/hub/pool.js`, `lib/alerts.js`) against a locally installed TypeScript 5.9 through
 `scripts/typecheck.ps1`; it is not part of CI and not a project-wide type check.
 `scripts/ui-check.ps1` renders the page in a running DSH instance for visual
 checks.

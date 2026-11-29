@@ -130,10 +130,14 @@ function requireProvider(provider) {
 
 /**
  * Account names whose read access to the credential store is too wide: the
- * `Everyone` and local `Users` principals, in English and German Windows.
- * Compared against the account part of `DOMAIN\name`.
+ * `Everyone`, local `Users` and `Authenticated Users` principals, in English
+ * and German Windows. Compared against the account part of `DOMAIN\name`.
  */
-const BROAD_ACCOUNTS = new Set(['everyone', 'jeder', 'users', 'benutzer'])
+const BROAD_ACCOUNTS = new Set([
+  'everyone', 'jeder',
+  'users', 'benutzer',
+  'authenticated users', 'authentifizierte benutzer'
+])
 
 /** @param {string} principal */
 function accountOf(principal) {
@@ -203,7 +207,26 @@ export function icaclsWarnings(output, filePath, user = process.env.USERNAME || 
 }
 
 /**
- * Print the credential file's ACL warnings. Any failure — no icacls, a missing
+ * Doctor's ACL lines: the warning and repair command for broad read access,
+ * one confirming line for a private file, or a skip note when icacls printed
+ * no parseable entry. A silent pass would be indistinguishable from a check
+ * that never ran.
+ *
+ * @param {string} output stdout of `icacls <file>`
+ * @param {string} filePath
+ * @param {string} [user] account the repair command keeps
+ * @returns {string[]}
+ */
+export function aclStatusLines(output, filePath, user = process.env.USERNAME || '') {
+  const warnings = icaclsWarnings(output, filePath, user)
+  if (warnings.length > 0) return warnings
+  const entries = parseIcaclsAcl(output, filePath).length
+  if (entries === 0) return ['  credential ACL: no entries readable; check skipped']
+  return [`  credential ACL: private (${entries} entries, no broad read access)`]
+}
+
+/**
+ * Print the credential file's ACL status. Any failure — no icacls, a missing
  * file, an unreadable ACL — is reported but never fails doctor.
  * @param {string} path
  */
@@ -211,7 +234,7 @@ function credentialAclCheck(path) {
   if (process.platform !== 'win32' || !existsSync(path)) return
   try {
     const output = execFileSync('icacls', [path], { encoding: 'utf8', timeout: 5000, windowsHide: true })
-    for (const line of icaclsWarnings(output, path)) console.log(line)
+    for (const line of aclStatusLines(output, path)) console.log(line)
   } catch (error) {
     console.log(`  ACL check skipped: ${error instanceof Error ? error.message : String(error)}`)
   }

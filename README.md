@@ -13,7 +13,9 @@ SuperGrok / X Premium and Google Antigravity become ordinary DSH
 model routes, paid for by the plan you already have, without an API key and
 without a second subscription client per account.
 
-Status: `1.1.3`, public edition. It ships the BYOK hub, the pool route and the
+![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
+
+Status: `1.2.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -73,7 +75,8 @@ fails over between members when one is rate limited, out of quota or down.
   is cooling or its plan is nearly spent. See [Pool (failover)](#pool-failover).
 - **Multi-account.** `login <provider> --account <name>` stores another grant
   per provider; `accounts` lists them and `switch` activates one. The cockpit
-  shows the same list and the pool uses each provider's active account.
+  shows the same list; a pool member uses the provider's active account unless
+  it pins one as `provider@slot/model`.
 - **Cockpit.** The plugin page in DSH shows one tile per provider (live,
   signed in, sign in, blocked, key), the pool chain with its last attempt order,
   and an ROI card: calls, tokens and priced value per provider and month, prompt
@@ -205,7 +208,9 @@ Named accounts: `node bin/login.mjs login xai --account work` stores a
 second grant at `unthrottle/xai-work`; `node bin/login.mjs accounts`
 lists the accounts and `node bin/login.mjs switch xai work` makes one
 active. The cockpit shows the same list on the provider tile and can switch
-without the CLI. The pool always uses the active account of a provider.
+without the CLI. A plain pool member uses the active account of a provider; a
+member written `provider@slot/model` pins one account (see
+[Pool](#pool-failover)).
 
 **One client per account.** A refresh token rotates when it is used. Do not run
 this plugin and another subscription client on the same grant at the same time.
@@ -250,8 +255,18 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
 A pool may set `routing` to `balanced` (default), `fastest`, `cheapest` or
 `quota`: once health, latency or forecast data exists, the listed policy orders
 the members; without data the configured order stays. `cheapest` has no cost
-signal wired yet. Accounts are per provider, and the pool uses the active
-account of each provider.
+signal wired yet. `cheapest-adequate` needs no signals: among the members that
+are not cooling and whose plan is below the kept-back limit it orders by the
+estimated list price of one call (20k input plus 2k output tokens at the
+`prices.js` rates), members without a list price after the priced ones in
+configured order; a subscription member whose plan window has room counts as
+$0, since the plan is prepaid. `monthlyCapUsd: 20` sets a monthly budget for
+members billed to an API key: once the list-price value of their calls this
+month reaches it, they are tried only as the last resort, after every other
+member. The `providers.mjs`/agent status line shows the policy and
+`cap $<spent> of $<cap>`. Calls on other adapters' routes are not counted
+toward the cap. A plain member uses the active account of its provider; a
+pinned member (`provider@slot/model`) always uses that account.
 
 With `routes: hub` a descriptor registers when its key resolves (harness
 credential store first, then the environment), when a keyless loopback server
@@ -301,6 +316,19 @@ text-only; members on other harness routes run with their route's default
 effort, and the harness projects images for them from that route's metadata. Failovers are logged as
 `[unthrottle] pool auto: <member> <code>, cooling <n> s; trying <next>`.
 
+A member may pin one of your named accounts as `provider@slot/model`, for
+example `members: [xai@work/grok-4.7, xai/grok-4.7]`: the first member signs
+requests with the grant at `unthrottle/xai-work` without switching the active
+account, the second uses whichever account is active. The slot follows the
+`--account` rule (lower-case letters, digits and `-`, at most 24 characters);
+an invalid slot is reported as a config issue and the member is dropped.
+Cooldowns, stickiness, failure rates and plan readings are kept per account, so
+one account hitting its window does not pause the other; a pinned member needs
+a subscription route of this plugin and is skipped on routes of other adapters.
+This is meant for separate accounts you own yourself, not for spreading one
+person's use over extra accounts: provider terms (Anthropic's usage policy
+among them) may treat that as abuse, and pinning multiplies no quota.
+
 Use it anywhere a model is chosen, for example as the subagent model
 `pool/auto`, so a rate-limited plan does not stop a running agent.
 
@@ -314,6 +342,41 @@ once and logged as `[unthrottle] pool auto: served by <member>`.
 node bin/providers.mjs pool          # pool/auto: served by anthropic/claude-opus-5-5 at …
 node bin/providers.mjs pool --json
 ```
+
+### Alerts
+
+Optional push alerts when a route locks, off by default. Four events exist:
+`quota` (a subscription plan window is spent, the same condition that raises
+the harness QUOTA notice), `blocked` (an account-level block was recorded on a
+grant), `auth` (a refresh failed terminally, for example `invalid_grant`, and a
+new sign-in is needed) and `pool-exhausted` (no pool member could serve a
+call). Each is one ntfy-compatible HTTP POST: a short plain-text body plus the
+headers `Title`, `Priority` (`high` for blocked, auth and pool-exhausted,
+`default` for quota) and `Tags`, and `Authorization: Bearer <token>` when a
+token is set. A generic webhook receives the same POST.
+
+```yaml
+- id: unthrottle
+  name: dsh-unthrottle
+  config:
+    alerts:
+      url: https://ntfy.sh/my-unthrottle-topic
+      token: NTFY_TOKEN        # credential ref name, resolved like API key refs; empty = no header
+      minIntervalMinutes: 30   # per (event, provider/pool)
+      events: [quota, blocked, auth, pool-exhausted]
+```
+
+The token is looked up like an API key ref: the DSH credential store first,
+then an environment variable of that name. The config only names the ref,
+never the token itself. While `alerts.url` is empty, `DSH_NTFY_URL` and
+`DSH_NTFY_TOKEN` from the environment apply, the same convention as
+`dsh-superagent`. A POST times out after 5 s, is retried at most once and never
+reaches the request path; a failure is logged once as `[unthrottle] alert
+delivery to <host> failed: <code>`. Messages carry the provider or pool id,
+model id, window name, reset time and error code only, never prompt text,
+tokens, grant fields, account ids or e-mail addresses. The cockpit status
+shows `alerts: { enabled, host, lastSentAt, lastError }`, with the target host
+only.
 
 ## Provider hub (BYOK)
 
@@ -494,6 +557,7 @@ lib/antigravity-auth.js       Antigravity loopback consent with CSRF verificatio
 lib/responses.js              shared Responses API translation (items, streaming blocks, usage, replay state)
 lib/probe.js                  harness-shaped Claude request probe (plan vs third-party classification)
 lib/usage.js                  Claude plan windows from anthropic-ratelimit-unified-* headers
+lib/alerts.js                 optional ntfy/webhook alerts when a route locks, rate limited, ids only
 lib/hub/yaml.js               dependency-free YAML subset reader for provider descriptors
 lib/hub/descriptor.js         strict descriptor schema, defaults and validation
 lib/hub/registry.js           providers.d loader with per-file error reporting
