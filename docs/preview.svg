@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-label="Unthrottle cockpit: provider tiles, a failover chain between three providers and two plan quota bars">
+  <rect width="640" height="300" rx="16" fill="#16181d"/>
+  <g fill="#1f232b" stroke="#2e3440" stroke-width="1.5">
+    <rect x="32" y="32" width="132" height="64" rx="10" stroke="#3ddc84"/>
+    <rect x="178" y="32" width="132" height="64" rx="10" stroke="#3ddc84"/>
+    <rect x="324" y="32" width="132" height="64" rx="10" stroke="#f0b429"/>
+    <rect x="470" y="32" width="138" height="64" rx="10"/>
+    <rect x="32" y="108" width="132" height="64" rx="10"/>
+    <rect x="178" y="108" width="132" height="64" rx="10"/>
+    <rect x="324" y="108" width="132" height="64" rx="10" stroke="#3ddc84"/>
+    <rect x="470" y="108" width="138" height="64" rx="10"/>
+  </g>
+  <g fill="#c9ced8">
+    <rect x="46" y="48" width="70" height="8" rx="4"/>
+    <rect x="192" y="48" width="58" height="8" rx="4"/>
+    <rect x="338" y="48" width="64" height="8" rx="4"/>
+    <rect x="484" y="48" width="76" height="8" rx="4"/>
+    <rect x="46" y="124" width="54" height="8" rx="4"/>
+    <rect x="192" y="124" width="68" height="8" rx="4"/>
+    <rect x="338" y="124" width="60" height="8" rx="4"/>
+    <rect x="484" y="124" width="50" height="8" rx="4"/>
+  </g>
+  <g fill="none" stroke-width="1.5">
+    <rect x="46" y="66" width="34" height="14" rx="7" stroke="#3ddc84"/>
+    <rect x="192" y="66" width="34" height="14" rx="7" stroke="#3ddc84"/>
+    <rect x="338" y="66" width="46" height="14" rx="7" stroke="#f0b429"/>
+    <rect x="484" y="66" width="40" height="14" rx="7" stroke="#5b6372"/>
+    <rect x="46" y="142" width="40" height="14" rx="7" stroke="#5b6372"/>
+    <rect x="192" y="142" width="40" height="14" rx="7" stroke="#5b6372"/>
+    <rect x="338" y="142" width="34" height="14" rx="7" stroke="#3ddc84"/>
+    <rect x="484" y="142" width="40" height="14" rx="7" stroke="#5b6372" stroke-dasharray="3 3"/>
+  </g>
+  <rect x="32" y="188" width="576" height="44" rx="10" fill="#1f232b" stroke="#2e3440" stroke-width="1.5"/>
+  <g stroke-width="1.5" fill="none">
+    <rect x="48" y="201" width="118" height="18" rx="9" stroke="#f0b429"/>
+    <rect x="206" y="201" width="104" height="18" rx="9" stroke="#3ddc84"/>
+    <rect x="350" y="201" width="104" height="18" rx="9" stroke="#3ddc84"/>
+    <rect x="494" y="201" width="98" height="18" rx="9" stroke="#5b6372" stroke-dasharray="3 3"/>
+  </g>
+  <g stroke="#8b93a1" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M174 210h22m-6-5 6 5-6 5"/>
+    <path d="M318 210h22m-6-5 6 5-6 5"/>
+    <path d="M462 210h22m-6-5 6 5-6 5"/>
+  </g>
+  <rect x="32" y="244" width="576" height="24" rx="8" fill="#1f232b" stroke="#2e3440" stroke-width="1.5"/>
+  <rect x="44" y="252" width="260" height="8" rx="4" fill="#2e3440"/>
+  <rect x="44" y="252" width="200" height="8" rx="4" fill="#f0b429"/>
+  <rect x="336" y="252" width="260" height="8" rx="4" fill="#2e3440"/>
+  <rect x="336" y="252" width="70" height="8" rx="4" fill="#4a7bd0"/>
+</svg>

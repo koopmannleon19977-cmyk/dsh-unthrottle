@@ -1,0 +1,15 @@
+# OpenAI's Responses API. `store: false` keeps every turn stateless, and the
+# protocol requests encrypted reasoning for replay when an effort is set.
+id: openai
+name: OpenAI
+protocol: openai-responses
+baseUrl: https://api.openai.com/v1
+auth:
+  type: api-key
+  env: OPENAI_API_KEY
+preset:
+  type: oauth
+  provider: openai
+  policy: standard
+  transport: subscription
+docs: https://platform.openai.com/docs/api-reference/responses

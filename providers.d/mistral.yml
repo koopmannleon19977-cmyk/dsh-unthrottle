@@ -1,0 +1,12 @@
+# Mistral's API reports usage in the final stream event itself, so the
+# descriptor does not ask for `stream_options`.
+id: mistral
+name: Mistral AI
+protocol: openai-chat
+baseUrl: https://api.mistral.ai/v1
+auth:
+  type: api-key
+  env: MISTRAL_API_KEY
+chat:
+  streamUsage: false
+docs: https://docs.mistral.ai/api/

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Unthrottle",
+    "description": "Alle Abos und API-Keys, die du schon hast, als Modellrouten in DeepSeek Harness. Der Pool „pool/auto“ wechselt beim Rate-Limit automatisch zum nächsten Anbieter. Im Cockpit unten siehst du jeden Anbieter, die Pool-Kette und das Claude-Kontingent; ein Klick auf eine Kachel öffnet Key-Eingabe, Verbindungstest und Freigabe. Keys liegen nur im DSH-Speicher. Abo-Routen in fremden Programmen können gegen die Nutzungsbedingungen des Anbieters verstoßen. Ausgeschaltet verschwinden alle Unthrottle-Routen aus der Modellwahl.",
+    "detail": "docs/DETAIL.de.md"
+  }
+}

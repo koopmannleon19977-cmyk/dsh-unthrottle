@@ -1,0 +1,27 @@
+# Zhipu GLM Coding Plan, mainland China endpoint (open.bigmodel.cn). Same plan
+# terms as the Z.ai endpoint, so the same explicit opt-in applies.
+id: zhipu-coding
+name: Zhipu GLM Coding Plan (CN)
+protocol: openai-chat
+baseUrl: https://open.bigmodel.cn/api/coding/paas/v4
+auth:
+  type: api-key
+  env: ZHIPU_API_KEY
+policy: tos-risk
+chat:
+  images: false
+models:
+  - id: glm-5.4
+    name: GLM-5.4
+    input:
+      - text
+  - id: glm-5.3
+    name: GLM-5.3
+    input:
+      - text
+  - id: glm-5.3-flash
+    name: GLM-5.3 Flash
+    input:
+      - text
+docs: https://docs.bigmodel.cn/
+notes: Plan terms restrict usage to listed tools; enable with hub.optIn [zhipu-coding] after reading them.

@@ -1,0 +1,18 @@
+- insert:
+    - id: unthrottle
+      name: dsh-unthrottle
+      config:
+        # A provider is only registered as an LLM route when it is enabled here
+        # AND has a stored grant. Leaving a provider disabled keeps its models
+        # out of the picker.
+        providers:
+          xai:
+            enabled: true
+          openai:
+            enabled: true
+          antigravity:
+            enabled: false
+        claudeThinkingDisplay: summarized
+        # auto: 1 hour prompt cache for conversation turns, 5 minutes for
+        # auxiliary requests (titles, compaction); or a fixed 5m / 1h.
+        claudeCacheTtl: auto

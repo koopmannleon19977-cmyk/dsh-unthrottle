@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Subscription providers">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1b1d21"/>
+  <path d="M18 44V26M32 44V18M46 44V32" stroke="#e8e6e1" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="18" cy="20" r="3.5" fill="#e8e6e1"/>
+  <circle cx="32" cy="12" r="3.5" fill="#e8e6e1"/>
+  <circle cx="46" cy="26" r="3.5" fill="#e8e6e1"/>
+</svg>

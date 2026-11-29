@@ -1,0 +1,12 @@
+# OpenRouter routes to many upstreams and asks callers to identify the app via
+# `X-Title`; the header is static and carries no credential.
+id: openrouter
+name: OpenRouter
+protocol: openai-chat
+baseUrl: https://openrouter.ai/api/v1
+auth:
+  type: api-key
+  env: OPENROUTER_API_KEY
+headers:
+  X-Title: Unthrottle
+docs: https://openrouter.ai/docs/api-reference/overview

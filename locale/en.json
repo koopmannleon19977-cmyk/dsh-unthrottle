@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Unthrottle",
+    "description": "Every plan and API key you already have as DeepSeek Harness model routes. The pool \"pool/auto\" moves to the next provider when one hits its rate limit. The cockpit below shows each provider, the pool chain and the Claude plan windows; click a tile to enter a key, test the connection or approve a route. Keys stay in the DSH store. Using a consumer plan outside the vendor's own client may breach its terms. Turned off, all Unthrottle routes leave the model picker.",
+    "detail": "docs/DETAIL.md"
+  }
+}

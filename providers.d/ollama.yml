@@ -1,0 +1,10 @@
+# Ollama's OpenAI-compatible endpoint on the local machine. No key: the route
+# registers only while the server answers, and disappears when it stops.
+id: ollama
+name: Ollama (local)
+protocol: openai-chat
+baseUrl: http://127.0.0.1:11434/v1
+auth:
+  type: none
+docs: https://github.com/ollama/ollama/blob/main/docs/openai.md
+notes: Models come from the running server; pull one with "ollama pull <model>".

@@ -1,0 +1,19 @@
+# Perplexity exposes no `/models` endpoint, so the static list is the catalog
+# the hub shows and the fallback when the live probe returns 404. The chat API
+# is text-only and streams usage without `stream_options`.
+id: perplexity
+name: Perplexity
+protocol: openai-chat
+baseUrl: https://api.perplexity.ai
+auth:
+  type: api-key
+  env: PERPLEXITY_API_KEY
+chat:
+  streamUsage: false
+  images: false
+models:
+  - sonar
+  - sonar-pro
+  - sonar-reasoning-pro
+  - sonar-deep-research
+docs: https://docs.perplexity.ai/api-reference/chat-completions-post

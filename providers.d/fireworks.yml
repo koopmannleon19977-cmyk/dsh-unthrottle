@@ -1,0 +1,12 @@
+# Fireworks' OpenAI-compatible inference endpoint; usage is not requested via
+# `stream_options`.
+id: fireworks
+name: Fireworks AI
+protocol: openai-chat
+baseUrl: https://api.fireworks.ai/inference/v1
+auth:
+  type: api-key
+  env: FIREWORKS_API_KEY
+chat:
+  streamUsage: false
+docs: https://docs.fireworks.ai/api-reference/post-chatcompletions

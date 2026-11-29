@@ -1,0 +1,24 @@
+# Uncensored BYOK route from the omp catalog (deepseek-v4.1-flash-uncensored).
+# The endpoint serves text only; the key lives in the DSH credential store.
+id: yeta
+name: Yeta (uncensored)
+protocol: openai-chat
+baseUrl: https://platform.yeta.ai/v1
+auth:
+  type: api-key
+  env: YETA_API_KEY
+chat:
+  reasoningEffort: true
+models:
+  - id: deepseek-v4.1-flash-uncensored
+    name: DeepSeek V4.1 Flash Uncensored (Yeta)
+    contextWindow: 1000000
+    maxOutputTokens: 65536
+    input:
+      - text
+    reasoning:
+      - low
+      - high
+      - max
+docs: https://platform.yeta.ai/
+notes: Uncensored BYOK route; no plan window.

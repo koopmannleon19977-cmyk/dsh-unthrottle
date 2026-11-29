@@ -1,0 +1,16 @@
+# Anthropic's documented developer API; the key travels in `x-api-key`.
+id: anthropic
+name: Anthropic
+protocol: anthropic-messages
+baseUrl: https://api.anthropic.com/v1
+auth:
+  type: api-key
+  env: ANTHROPIC_API_KEY
+  header: x-api-key
+preset:
+  type: oauth
+  provider: anthropic
+  policy: standard
+  transport: subscription
+docs: https://docs.anthropic.com/en/api/messages
+notes: "Anthropic's Usage Policy (since 2026-11-12) forbids routing requests through consumer plans and misrepresenting the client; such use may be billed as extra usage and accounts can be restricted. The API key route (ANTHROPIC_API_KEY) is the conforming way. See README, Limits."

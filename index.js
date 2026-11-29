@@ -1,0 +1,743 @@
+import z from '@deepseek-ai/schemastery'
+import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials'
+import * as dshLlm from '@deepseek-ai/dsh-llm'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { createAboAdapterClass, PROVIDERS, enabledProviders, rateLimitWarning, routeSelection } from './lib/adapter.js'
+import { buildStatus } from './lib/cockpit/status.js'
+import { cockpitRoutes, ownsRoutes } from './lib/cockpit/host.js'
+import { createUsageTracker, statusInput } from './lib/cockpit/live.js'
+import { statusTool } from './lib/cockpit/tool.js'
+import { createClientReports } from './lib/cockpit/reports.js'
+import { createTurnLedger, turnsRoute } from './lib/cockpit/turns.js'
+import { createRoiLedger, roiPath } from './lib/cockpit/roi.js'
+import { SIGNIN_PROVIDERS, createSignIn, signInRoute } from './lib/cockpit/signin.js'
+import { BUILD_EDITION, resolveEdition, subscriptionProviders } from './lib/edition.js'
+import { providerActions } from './lib/cockpit/providers.js'
+import { CREDENTIAL_PROVIDERS, GrantStore, LEGACY_RECORD_SCOPE, RECORD_SCOPE, legacyGrantFile, migrateLegacyGrants, migrateRecordScope } from './lib/credentials.js'
+import { accountsPath, createAccountIndex } from './lib/accounts.js'
+import { createHubAdapterClass, hubProviderRoutes, probeLocal } from './lib/hub/adapter.js'
+import { createLatencyBook } from './lib/latency.js'
+import { createKeySource } from './lib/hub/keys.js'
+import { DEFAULT_POOLS, POOL_PROVIDER, RoutingLedger, normalizePools } from './lib/hub/pool.js'
+import { createPoolStatus } from './lib/hub/pool-status.js'
+import { loadRegistry } from './lib/hub/registry.js'
+import { forecastFull, planUtilizationOf } from './lib/usage.js'
+
+const { LlmAdapter, LlmError, attributionHeaders } = dshLlm
+/** Optional in older runtimes; text-only pool members get image placeholders through it. */
+const projectImagesForTextModel = typeof dshLlm.projectImagesForTextModel === 'function'
+  ? dshLlm.projectImagesForTextModel
+  : undefined
+
+export const name = 'dsh-unthrottle'
+export const inject = ['llm', 'credentials']
+
+/** The sign-in CLI the cockpit shows for a subscription without a grant. */
+const LOGIN_SCRIPT = fileURLToPath(new URL('./bin/login.mjs', import.meta.url))
+
+/** The row id `cordis.patch.yml` gives this bundle; the row that serves the cockpit routes. */
+export const ROW_ID = 'unthrottle'
+
+const providerToggle = (defaultEnabled, label) => z.object({
+  enabled: z.boolean().default(defaultEnabled).description(`Register the ${label} subscription route when a grant is present.`)
+}).default({ enabled: defaultEnabled })
+
+export const Config = z.object({
+  providers: z.object({
+    anthropic: providerToggle(true, 'Claude Pro/Max'),
+    xai: providerToggle(true, 'SuperGrok / X Premium'),
+    openai: providerToggle(true, 'ChatGPT plan (Sign in with ChatGPT)'),
+    antigravity: providerToggle(false, 'Google Antigravity (Gemini-only, account TOS risk)')
+  }).default({
+    anthropic: { enabled: true },
+    xai: { enabled: true },
+    openai: { enabled: true },
+    antigravity: { enabled: false }
+  }).description('Per-provider route toggles. A provider registers only when enabled AND backed by a stored grant.'),
+  routes: z.union([z.const('hub'), z.const('legacy')]).default('hub')
+    .description('Route registration. hub (default) serves subscriptions through the registry presets and keeps the verified provider modules as their transport; legacy keeps the direct subscription routes and only adds BYOK hub routes.'),
+  hub: z.object({
+    enabled: z.boolean().default(true)
+      .description('Register descriptors from providers.d as model routes.'),
+    providers: z.array(z.string()).default([])
+      .description('Optional allowlist of descriptor ids; an empty list means every descriptor whose key or policy-enabled preset is available.'),
+    presets: z.boolean().default(true)
+      .description('Allow OAuth presets to register according to their policy. false turns every preset off.'),
+    optIn: z.array(z.string()).default([])
+      .description('Descriptor ids that need an explicit decision: key-based plans whose policy is not standard (zai-coding, zhipu-coding) and descriptors the harness also ships natively (deepseek).'),
+    dirs: z.array(z.string()).default([])
+      .description('Extra descriptor directories; $DSH_HOME/providers.d is always read. A user descriptor replaces the bundled one with the same id.'),
+    localProbe: z.boolean().default(true)
+      .description('Register keyless loopback endpoints (Ollama, LM Studio) only while they answer; checked every 60 seconds.')
+  }).default({ enabled: true, providers: [], presets: true, optIn: [], dirs: [], localProbe: true })
+    .description('Provider hub. A descriptor whose id is claimed by a legacy subscription route stays with that route.'),
+  presets: z.object({
+    anthropic: z.boolean().default(true).description('Enable the Anthropic subscription preset.'),
+    xai: z.boolean().default(true).description('Enable the xAI subscription preset.'),
+    openai: z.boolean().default(true).description('Enable the ChatGPT-plan subscription preset.'),
+    antigravity: z.boolean().default(false).description('Enable the Antigravity preset (account-level TOS risk).')
+  }).default({ anthropic: true, xai: true, openai: true, antigravity: false })
+    .description('Per-provider preset overrides; the policy default applies when a value is absent.'),
+  pool: z.object({
+    enabled: z.boolean().default(true)
+      .description('Register the "pool" route: one model per pool, failing over to the next member when one is rate limited, out of quota or down.')
+  }).default({ enabled: true }),
+  pools: z.array(z.object({
+    id: z.string().description('Model id under the pool route, for example "auto".'),
+    name: z.string().default('').description('Display name in the model picker.'),
+    members: z.array(z.string()).description('Ordered "provider/model" entries; any registered harness route may be a member.'),
+    routing: z.union([z.const('balanced'), z.const('fastest'), z.const('cheapest'), z.const('quota')]).description('Member ordering policy once health/latency signals exist; balanced is the default.')
+  })).default(DEFAULT_POOLS.map(pool => ({ id: pool.id, name: pool.name, members: [...pool.members] })))
+    .description('Failover pools. Members without a credential or route are skipped.'),
+  claudeThinkingDisplay: z.union([z.const('summarized'), z.const('omitted')]).default('summarized')
+    .description('How Claude adaptive thinking blocks are returned: summarized (visible in UI) or omitted (encrypted signature only).'),
+  claudeCacheTtl: z.union([z.const('auto'), z.const('5m'), z.const('1h')]).default('auto')
+    .description('Claude prompt-cache lifetime: auto = 1 hour for conversation turns and 5 minutes for auxiliary requests, or a fixed 5m / 1h.'),
+  planPrices: z.object({
+    anthropic: z.number().default(0).description('Monthly price of the Claude plan in USD; 0 shows the API value without a ratio.'),
+    xai: z.number().default(0).description('Monthly price of the Grok plan in USD.'),
+    openai: z.number().default(0).description('Monthly price of the ChatGPT plan in USD.')
+  }).default({ anthropic: 0, xai: 0, openai: 0 })
+    .description('What each subscription costs per month, to compare with the API list-price value of its use.'),
+  edition: z.union([z.const('private'), z.const('public')]).default('private')
+    .description('Edition. The public value ships without the Claude subscription route; a row can narrow a private build to public but never the other way.'),
+  roiExtraProviders: z.array(z.string()).default([])
+    .description('Further route ids to count on the ROI card besides the subscriptions (anthropic, xai, openai).')
+})
+
+/** How often the same plan-usage warning may repeat in the log. */
+const RATE_LIMIT_WARN_INTERVAL_MS = 30 * 60 * 1000
+
+/** The context of the running plugin, for services the adapter resolves lazily. */
+let activeContext
+
+/**
+ * @param {any} ctx
+ * @param {string} name
+ */
+function service(ctx, name) {
+  if (!ctx || typeof ctx.get !== 'function') return undefined
+  try {
+    return ctx.get(name)
+  } catch {
+    return undefined
+  }
+}
+
+const AboAdapter = createAboAdapterClass({
+  LlmAdapter,
+  LlmError,
+  attributionHeaders,
+  resolveAttachments: () => service(activeContext, 'attachments')
+})
+
+const HubAdapter = createHubAdapterClass({
+  LlmAdapter,
+  LlmError,
+  resolveAttachments: () => service(activeContext, 'attachments'),
+  projectImages: projectImagesForTextModel
+})
+
+/** How often keyless loopback endpoints are probed while the plugin runs. */
+const LOCAL_PROBE_INTERVAL_MS = 60 * 1000
+
+/** How often a grant close to its expiry is renewed before a request needs it. */
+const REFRESH_SOON_INTERVAL_MS = 60 * 1000
+
+/** The user descriptor directory that is read on top of the bundled registry. */
+export function userDescriptorDir() {
+  return join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'providers.d')
+}
+
+/**
+ * @param {Set<string>} a
+ * @param {Set<string>} b
+ */
+function sameSet(a, b) {
+  if (a.size !== b.size) return false
+  for (const value of a) if (!b.has(value)) return false
+  return true
+}
+
+/**
+ * Change this plugin's own row in the profile through DSH's config editor,
+ * which validates the whole config, writes the profile patch and reloads the
+ * plugin. Only the row whose fiber is ours is written, never one found by name.
+ *
+ * @param {any} ctx
+ * @param {(current: Record<string, any>) => Record<string, any>} change
+ */
+export async function editOwnConfig(ctx, change) {
+  const editor = service(ctx, 'configEditor')
+  if (!editor || typeof editor.entries !== 'function' || typeof editor.edit !== 'function') {
+    throw new Error('the profile editor is not available')
+  }
+  const fiber = ctx.fiber
+  const holds = (held) => held !== undefined && held !== null && (held === fiber || held.ctx?.fiber === fiber)
+  const mine = editor.entries().filter(entry => holds(entry?.fiber))
+  if (mine.length !== 1) throw new Error('this plugin row was not found in the profile')
+  await editor.edit(mine[0], (current) => change(current && typeof current === 'object' ? current : {}))
+}
+
+/**
+ * The grant store's record backend over the harness credential service. Its
+ * `modifyRecord` is the exclusive, cross-process write path the store's
+ * refresh relies on; refs are read and removed only to migrate 0.2–0.4 grants.
+ *
+ * @param {any} credentials `ctx.credentials`
+ * @returns {import('./lib/credentials.js').RecordBackend}
+ */
+export function credentialRecords(credentials) {
+  const keyOf = (/** @type {string} */ name) => {
+    const slash = name.indexOf('/')
+    return credentialKey(name.slice(0, slash), name.slice(slash + 1))
+  }
+  return {
+    read: (name) => credentials.readRecord(keyOf(name)),
+    modify: (name, mutate) => credentials.modifyRecord(keyOf(name), mutate),
+    async remove(name) {
+      await credentials.deleteRecord(keyOf(name))
+    },
+    async readRef(name) {
+      try {
+        const hit = await credentials.resolve(credentialRef(name))
+        return hit && hit.value ? String(hit.value) : undefined
+      } catch {
+        return undefined
+      }
+    },
+    async unsetRef(name) {
+      await credentials.unset(credentialRef(name))
+    }
+  }
+}
+
+/**
+ * Register one LLM route per subscription provider that is enabled in the
+ * row's config and has a grant record. Grants from 0.2–0.4 are moved into
+ * records first; a record written later (a CLI sign-in) registers its route
+ * without a restart.
+ *
+ * @param {any} ctx
+ * @param {{ providers?: Record<string, { enabled?: boolean }>, claudeThinkingDisplay?: 'summarized'|'omitted', claudeCacheTtl?: 'auto'|'5m'|'1h' }} [config]
+ */
+export async function apply(ctx, config = {}) {
+  activeContext = ctx
+  // Build-time edition, narrowed (never widened) by the row's own setting.
+  const edition = resolveEdition(BUILD_EDITION, config?.edition)
+  if (edition === 'public') ctx.logger?.info?.('[unthrottle] public edition: no Claude subscription route, no Claude sign-in')
+  // One list for the flow and the tile flag: a button must never offer what the host refuses.
+  const signedIn = subscriptionProviders(SIGNIN_PROVIDERS, edition)
+  const records = credentialRecords(ctx.credentials)
+  // Named accounts are stored beside the default grant; the index decides which
+  // slot a provider reads. Without it the store behaves as before.
+  const accounts = createAccountIndex(accountsPath(process.env.DSH_HOME || join(homedir(), '.dsh')))
+  const store = new GrantStore({ records, accounts })
+  const usage = createUsageTracker()
+  // API list-price value of what each subscription served this month.
+  const roi = createRoiLedger({ path: roiPath() })
+  void roi.load()
+  // Only subscriptions (and routes the user lists) belong on the ROI card.
+  const roiProviders = new Set(['anthropic', 'xai', 'openai', ...((config?.roiExtraProviders || []).filter(id => typeof id === 'string'))])
+  const recordUsage = (provider, model, used, extra) => {
+    if (roiProviders.has(provider)) roi.record(provider, model, used, extra)
+  }
+  ctx.effect?.(() => () => { void roi.flush() })
+  /** Last plan headers each provider answered with, recorded for the cockpit. */
+
+  let lastWarning = { text: '', at: 0 }
+  const adapter = new AboAdapter(store, {
+    edition,
+    claudeThinkingDisplay: config?.claudeThinkingDisplay || 'summarized',
+    claudeCacheTtl: config?.claudeCacheTtl || 'auto',
+    onUsage: recordUsage,
+    onRateLimit: (provider, headers) => {
+      usage.record(provider, headers)
+      const warning = rateLimitWarning(headers)
+      if (!warning) return
+      const now = Date.now()
+      if (warning === lastWarning.text && now - lastWarning.at < RATE_LIMIT_WARN_INTERVAL_MS) return
+      lastWarning = { text: warning, at: now }
+      ctx.logger?.warn?.(`[unthrottle] ${warning}`)
+    }
+  })
+
+  try {
+    const { moved, dropped } = await migrateRecordScope({ records, providers: CREDENTIAL_PROVIDERS })
+    if (moved.length) ctx.logger?.info?.(`[unthrottle] moved grants from ${LEGACY_RECORD_SCOPE}/ to ${RECORD_SCOPE}/: ${moved.join(', ')}`)
+    if (dropped.length) ctx.logger?.info?.(`[unthrottle] removed superseded ${LEGACY_RECORD_SCOPE}/ records: ${dropped.join(', ')}`)
+  } catch (error) {
+    ctx.logger?.warn?.(`[unthrottle] record scope migration failed, run "node bin/login.mjs migrate" with DSH closed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  try {
+    const { migrated, cleaned } = await migrateLegacyGrants({
+      records,
+      providers: CREDENTIAL_PROVIDERS,
+      legacyFile: legacyGrantFile(),
+      log: (message) => ctx.logger?.warn?.(`[unthrottle] ${message}`)
+    })
+    if (migrated.length) ctx.logger?.info?.(`[unthrottle] moved grants into credential records: ${migrated.join(', ')}`)
+    if (cleaned.length) ctx.logger?.info?.(`[unthrottle] removed legacy grant copies: ${cleaned.join(', ')}`)
+  } catch (error) {
+    ctx.logger?.warn?.(`[unthrottle] legacy grant migration failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  /** @type {Set<string>} */
+  const legacyRegistered = new Set()
+  let legacyChain = Promise.resolve()
+  const registerLegacy = (/** @type {boolean} */ logMissing) => {
+    legacyChain = legacyChain.then(async () => {
+      const { withGrant, withoutGrant } = await routeSelection(store, config)
+      const added = withGrant.filter(provider => !legacyRegistered.has(provider))
+      if (added.length) {
+        ctx.effect(() => {
+          const dispose = ctx.llm.registerAdapter(added, adapter)
+          for (const provider of added) legacyRegistered.add(provider)
+          return () => {
+            for (const provider of added) legacyRegistered.delete(provider)
+            if (typeof dispose === 'function') dispose()
+          }
+        })
+        ctx.logger?.info?.(`[unthrottle] subscription routes registered: ${added.join(', ')}`)
+      }
+      if (logMissing) {
+        for (const provider of withoutGrant) {
+          ctx.logger?.info?.(`[unthrottle] ${provider} is enabled but has no grant; run "node bin/login.mjs login ${provider}"`)
+        }
+      }
+    }).catch(error => {
+      ctx.logger?.warn?.(`[unthrottle] route registration failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return legacyChain
+  }
+
+  const useLegacy = config?.routes === 'legacy'
+  const keys = createKeySource({ credentials: ctx.credentials, toRef: credentialRef })
+  const { pools, issues: poolIssues } = config?.pool?.enabled === false
+    ? { pools: [], issues: [] }
+    : normalizePools(config?.pools ?? DEFAULT_POOLS.map(pool => ({ ...pool, members: [...pool.members] })))
+  for (const issue of poolIssues) ctx.logger?.warn?.(`[unthrottle] ${issue}`)
+
+  // Declared before the hub adapter: its onTurn callback can fire during the
+  // first registry sync, so the ledger and latency book must already exist.
+  // What the Web half reports about its own slots, so the agent can verify the page.
+  const clientReports = createClientReports()
+  // Which route served each model call, per session, for the tag under a turn.
+  const turnLedger = createTurnLedger()
+  // Time to the first streamed chunk per provider, for the ROI card.
+  const latency = createLatencyBook()
+  // Which members answered and which failed, for the health signals.
+  const outcomes = new Map()
+  const recordOutcome = (provider, ok) => {
+    if (typeof provider !== 'string' || !provider) return
+    const entry = outcomes.get(provider) || { ok: 0, failed: 0 }
+    if (ok) entry.ok += 1
+    else entry.failed += 1
+    outcomes.set(provider, entry)
+  }
+  const failureRateOf = (provider) => {
+    const entry = outcomes.get(provider)
+    if (!entry || entry.ok + entry.failed < 4) return undefined
+    return entry.failed / (entry.ok + entry.failed)
+  }
+  const forecastMinutesOf = (provider) => {
+    const snapshot = usage.get(provider)
+    if (!snapshot) return undefined
+    const forecast = forecastFull(usage.history(provider), Date.now())
+    return forecast && Number.isFinite(forecast.minutes) ? forecast.minutes : undefined
+  }
+  const healthOf = (provider) => {
+    const entry = {}
+    const p95 = latency.p95(provider)
+    if (p95 !== undefined) entry.latencyP95 = p95
+    const failureRate = failureRateOf(provider)
+    if (failureRate !== undefined) entry.failureRate = failureRate
+    const utilization = planUtilizationOf(usage.get(provider))
+    if (utilization !== undefined) entry.planUtilization = utilization
+    return Object.keys(entry).length ? entry : undefined
+  }
+  // The pool sorts with the same signals the page shows.
+  const routingLedger = new RoutingLedger()
+
+  const poolStatus = createPoolStatus()
+  /** @type {any} */ let hubRegistry = { descriptors: [], errors: [] }
+  /** @type {any} */ let hub = null
+  if (config?.hub?.enabled !== false) {
+    try {
+      hubRegistry = await loadRegistry({ overrides: [userDescriptorDir(), ...(config?.hub?.dirs || [])] })
+      for (const issue of hubRegistry.errors) ctx.logger?.warn?.(`[unthrottle] ${issue.message}`)
+      hub = new HubAdapter(hubRegistry.descriptors, {
+        edition,
+        config,
+        store,
+        keys,
+        pools,
+        runtime: ctx.llm,
+        claudeThinkingDisplay: config?.claudeThinkingDisplay || 'summarized',
+        claudeCacheTtl: config?.claudeCacheTtl || 'auto',
+        onRateLimit: (provider, headers) => {
+          usage.record(provider, headers)
+          const warning = rateLimitWarning(headers)
+          if (!warning) return
+          const now = Date.now()
+          if (warning === lastWarning.text && now - lastWarning.at < RATE_LIMIT_WARN_INTERVAL_MS) return
+          lastWarning = { text: warning, at: now }
+          ctx.logger?.warn?.(`[unthrottle] ${warning}`)
+        },
+        onTurn: (turn) => {
+          turnLedger.record(turn)
+          const signals = turnSignals(turn)
+          if (signals.provider && Number.isFinite(turn.ttftMs)) latency.record(signals.provider, turn.ttftMs)
+          if (signals.provider) recordOutcome(signals.provider, turn.ok === true)
+          for (const failed of signals.failed) recordOutcome(failed, false)
+        },
+        onUsage: recordUsage,
+        // The fullest plan window each subscription last reported; a spent or
+        // rejected status counts as full.
+        planUtilization: (provider) => planUtilizationOf(usage.get(provider)),
+        signals: {
+          latencyP95: (provider) => latency.p95(provider),
+          forecastMinutes: (provider) => forecastMinutesOf(provider),
+          failureRate: (provider) => failureRateOf(provider)
+        },
+        decisions: routingLedger,
+        onPoolEvent: (pool, event) => {
+          const changed = poolStatus.record(pool, event)
+          if (event.type === 'served') {
+            if (changed) ctx.logger?.info?.(`[unthrottle] pool ${pool}: served by ${event.member.key}`)
+            return
+          }
+          if (event.type !== 'failover') return
+          const seconds = Math.round((event.cooldownMs || 0) / 1000)
+          ctx.logger?.info?.(`[unthrottle] pool ${pool}: ${event.member.key} ${event.failure.code}${event.failure.status ? ` ${event.failure.status}` : ''}, cooling ${seconds} s${event.next ? `; trying ${event.next.key}` : ''}`)
+        }
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`[unthrottle] hub registry failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const keyedDescriptors = hubRegistry.descriptors.filter(descriptor => descriptor.auth?.type === 'api-key')
+  const localDescriptors = hubRegistry.descriptors.filter(descriptor => descriptor.auth?.type === 'none')
+  const keyRefs = new Set(keyedDescriptors.map(descriptor => descriptor.auth.env))
+
+  /** Routes the hub registration currently holds. */
+  /** @type {Set<string>} */
+  let hubRoutes = new Set()
+  /** @type {any} */ let hubHandle = null
+  /** @type {Set<string>} */
+  let reachable = new Set()
+  /** Last reported selection gaps, so a periodic sync does not repeat them. */
+  let lastReport = ''
+  /** Grant summaries and key state the cockpit snapshot is built from, refreshed by each sync. */
+  /** @type {Map<string, any>} */
+  const liveGrants = new Map()
+  /** @type {Map<string, Array<{ slot: string, label: string, active: boolean }>>} */
+  const liveAccounts = new Map()
+  /** @type {Set<string>} */
+  let liveKeyed = new Set()
+  /** @type {Map<string, string>} descriptor id -> key source ('store' | 'env') */
+  const liveKeySources = new Map()
+  /** The gaps the last route selection reported, for the cockpit's provider cards. */
+  /** @type {{ needsOptIn?: readonly string[], skipped?: ReadonlyArray<{ id: string, reason: string }> }} */
+  let lastSelection = { needsOptIn: [], skipped: [] }
+  let hubChain = Promise.resolve()
+
+  const syncHub = (/** @type {{ probe?: boolean, report?: boolean }} */ options = {}) => {
+    hubChain = hubChain.then(async () => {
+      if (!hub) return
+      /** @type {Set<string>} */
+      const grants = new Set()
+      liveGrants.clear()
+      for (const descriptor of hubRegistry.descriptors) {
+        if (!descriptor.preset || grants.has(descriptor.preset.provider)) continue
+        try {
+          // The summary is what the cockpit shows: expiry and block state, never a token.
+          const grant = await store.read(descriptor.preset.provider)
+          if (!grant) continue
+          grants.add(descriptor.preset.provider)
+          liveGrants.set(descriptor.preset.provider, {
+            ...(Number.isFinite(grant.expires) ? { expires: grant.expires } : {}),
+            // When the sign-in itself ends; only a new sign-in moves that instant.
+            ...(Number.isFinite(grant.refreshExpires) ? { refreshExpires: grant.refreshExpires } : {}),
+            ...(grant.blocked ? { blocked: { reason: grant.blocked.reason, at: grant.blocked.at } } : {})
+          })
+        } catch {
+          // A store read failure only means "no grant to hand to a preset".
+        }
+      }
+      liveAccounts.clear()
+      for (const provider of signedIn) {
+        try {
+          const list = await store.accountsOf(provider)
+          if (list.length) liveAccounts.set(provider, list)
+        } catch {
+          // an unreadable account index means no named accounts
+        }
+      }
+      /** @type {Set<string>} */
+      const keyed = new Set()
+      liveKeySources.clear()
+      for (const descriptor of keyedDescriptors) {
+        const hit = await keys.resolve(descriptor.auth.env)
+        if (!hit) continue
+        keyed.add(descriptor.id)
+        // Where the key comes from (store or env), never the key itself.
+        liveKeySources.set(descriptor.id, hit.source)
+      }
+      liveKeyed = keyed
+      if (options.probe && config?.hub?.localProbe !== false) {
+        const next = new Set()
+        await Promise.all(localDescriptors.map(async (descriptor) => {
+          if (await probeLocal(descriptor)) next.add(descriptor.id)
+        }))
+        reachable = next
+      } else if (config?.hub?.localProbe === false) {
+        reachable = new Set()
+      }
+      /** @type {Set<string>} */
+      let foreign = new Set()
+      try {
+        foreign = new Set((ctx.llm.listProviders?.() || []).map(entry => entry.id).filter(id => !hubRoutes.has(id)))
+      } catch {
+        // Without a provider listing the registration below still refuses duplicates.
+      }
+      const selection = hubProviderRoutes({
+        descriptors: hubRegistry.descriptors,
+        reserved: useLegacy ? enabledProviders(config) : [],
+        allow: config?.hub?.providers || [],
+        config,
+        grants: [...grants],
+        keyed,
+        reachable,
+        optIn: config?.hub?.optIn || [],
+        foreign,
+        usePresets: useLegacy ? false : config?.hub?.presets !== false
+      })
+      const previousActive = new Set(hub.activeRoutes)
+      lastSelection = selection
+      hub.ownedRoutes = new Set(hubRoutes)
+      const nextRoutes = new Set(selection.selected.map(descriptor => descriptor.id))
+      hub.setActiveRoutes(nextRoutes)
+      if (pools.length > 0 && !foreign.has(POOL_PROVIDER) && hub.poolsAvailable()) nextRoutes.add(POOL_PROVIDER)
+
+      const report = JSON.stringify([selection.missingGrant, selection.needsOptIn, selection.skipped])
+      if ((options.report || report !== lastReport) && options.report !== false) {
+        lastReport = report
+        if (selection.missingGrant.length) ctx.logger?.info?.(`[unthrottle] presets without a grant: ${selection.missingGrant.join(', ')}`)
+        if (selection.needsOptIn.length) ctx.logger?.info?.(`[unthrottle] keys present but policy needs hub.optIn: ${selection.needsOptIn.join(', ')}`)
+        for (const entry of selection.skipped) ctx.logger?.info?.(`[unthrottle] ${entry.id} skipped: ${entry.reason}`)
+      }
+
+      if (sameSet(nextRoutes, hubRoutes)) return
+      const ids = [...nextRoutes]
+      try {
+        if (!hubHandle) {
+          if (ids.length === 0) return
+          hubHandle = ctx.llm.registerAdapter(ids, hub)
+        } else {
+          hubHandle.replace(ids)
+        }
+      } catch (error) {
+        hub.setActiveRoutes(previousActive)
+        ctx.logger?.warn?.(`[unthrottle] hub route registration failed: ${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
+      const added = ids.filter(id => !hubRoutes.has(id))
+      const removed = [...hubRoutes].filter(id => !nextRoutes.has(id))
+      hubRoutes = nextRoutes
+      hub.ownedRoutes = new Set(nextRoutes)
+      if (added.length) ctx.logger?.info?.(`[unthrottle] hub routes registered: ${added.join(', ')}`)
+      if (removed.length) ctx.logger?.info?.(`[unthrottle] hub routes removed: ${removed.join(', ')}`)
+    }).catch(error => {
+      ctx.logger?.warn?.(`[unthrottle] hub route registration failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return hubChain
+  }
+
+  ctx.on('credentials/record-updated', (key) => {
+    if (!String(key).startsWith(`${RECORD_SCOPE}/`)) return
+    if (useLegacy) void registerLegacy(false)
+    void syncHub()
+  })
+  ctx.on('credentials/reference-updated', (ref) => {
+    if (keyRefs.has(String(ref))) void syncHub()
+  })
+  // Another adapter appearing or leaving changes which ids are free and which
+  // foreign routes a pool can use. Our own replace() also lands here; the
+  // follow-up sync then finds nothing to change.
+  ctx.on('llm/adapters-updated', () => {
+    void syncHub({ report: false })
+  })
+  if (localDescriptors.length > 0 && config?.hub?.localProbe !== false) {
+    ctx.effect(() => {
+      const timer = setInterval(() => { void syncHub({ probe: true, report: false }) }, LOCAL_PROBE_INTERVAL_MS)
+      timer.unref?.()
+      return () => clearInterval(timer)
+    })
+  }
+  // Keep the access tokens ahead of their expiry so a request never waits for a
+  // token exchange. A pass for a provider without a grant, a block or a recent
+  // failure is a no-op, so the sweep costs one record read per provider.
+  ctx.effect(() => {
+    const providers = enabledProviders(config)
+    const timer = setInterval(() => {
+      for (const provider of providers) void store.refreshSoon(provider)
+    }, REFRESH_SOON_INTERVAL_MS)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  })
+  if (useLegacy) await registerLegacy(true)
+  await syncHub({ probe: true, report: true })
+
+  // The cockpit: one exact route the plugin's own page reads and posts to. It
+  // exists only where the profile carries a Web server, so a headless run
+  // serves nothing; DSH answers these routes to owner peers alone.
+  const buildStatusNow = () => withRoi(buildStatus(statusInput({
+    descriptors: hubRegistry.descriptors,
+    hub,
+    pools,
+    poolStatus,
+    grants: liveGrants,
+    keyed: liveKeyed,
+    reachable,
+    selection: lastSelection,
+    usage,
+    latency: latency.summary(),
+    accounts: liveAccounts,
+    health: (provider) => healthOf(provider),
+    poolDecision: (poolId) => routingLedger.poolDecision(poolId),
+    keySources: liveKeySources,
+    optIn: config?.hub?.optIn || [],
+    // A terminal line only where this build can actually sign in.
+    loginCommand: (provider) => (signedIn.includes(provider) ? `node "${LOGIN_SCRIPT}" login ${provider}` : undefined),
+    // Which tiles can run the whole sign-in themselves; the terminal line stays.
+    loginApp: (provider) => signedIn.includes(provider),
+    // What the harness registered for us, the pool route included; the hub's
+    // own active set holds descriptor routes only.
+    activeRoutes: hubRoutes
+  })))
+  /** @param {any} status */
+  function withRoi(status) {
+    try {
+      return { ...status, roi: roi.summary(config?.planPrices || {}) }
+    } catch {
+      return status
+    }
+  }
+  const actions = {
+    async recheck() {
+      await syncHub({ probe: true, report: true })
+      return { pools: pools.length }
+    },
+    resetCooldowns() {
+      const cleared = hub?.cooldowns ? hub.cooldowns.entries.size : 0
+      hub?.cooldowns?.entries.clear()
+      return { cleared }
+    }
+  }
+  // In-app sign-in from the provider tile; the grant goes straight into the store.
+  const signIn = createSignIn({
+    store,
+    providers: signedIn,
+    sync: () => syncHub({ report: false }),
+    log: (message) => ctx.logger?.warn?.(`[unthrottle] ${message}`)
+  })
+  /** @type {string[]} */
+  const servedRoutes = []
+  let toolRegistered = false
+  const selfcheck = () => {
+    let clientModule = 'unknown'
+    try {
+      const modules = service(ctx, 'clientModules')
+      if (modules && typeof modules.clientPath === 'function') clientModule = modules.clientPath(name) ? 'registered' : 'missing'
+    } catch {
+      clientModule = 'unknown'
+    }
+    return {
+      host: { routes: [...servedRoutes], tool: toolRegistered, clientModule },
+      client: clientReports.snapshot()
+    }
+  }
+
+  // The agent reads the same snapshot and runs the same repairs as the page.
+  ctx.inject(['tools'], (inner) => {
+    if (!ownsRoutes(ctx.fiber?.entry?.options?.id, ROW_ID)) return
+    if (typeof inner.tools?.register !== 'function') return
+    inner.effect(() => {
+      const dispose = inner.tools.register(statusTool({ build: buildStatusNow, actions, selfcheck }))
+      toolRegistered = true
+      return () => {
+        toolRegistered = false
+        if (typeof dispose === 'function') dispose()
+      }
+    })
+  })
+  ctx.inject(['connection'], (inner) => {
+    if (!ownsRoutes(ctx.fiber?.entry?.options?.id, ROW_ID)) return
+    if (typeof inner.connection?.fetch?.register !== 'function') return
+    for (const route of cockpitRoutes({
+      build: buildStatusNow,
+      actions,
+      reports: clientReports,
+      provider: providerActions({
+        descriptors: () => hubRegistry.descriptors,
+        hub: () => hub,
+        credentials: ctx.credentials,
+        toRef: credentialRef,
+        keySource: (env) => keys.describe(env),
+        resolveKey: async (env) => (await keys.resolve(env))?.value,
+        accountsOf: (provider) => store.accountsOf(provider),
+        switchAccount: async (provider, slot) => {
+          const switched = await store.switchAccount(provider, slot)
+          // The plan windows belong to the account that answered last.
+          if (switched) usage.forget(provider)
+          return switched
+        },
+        setOptIn: (id, on) => editOwnConfig(ctx, (current) => {
+          const hubConfig = current?.hub && typeof current.hub === 'object' ? current.hub : {}
+          const list = Array.isArray(hubConfig.optIn) ? hubConfig.optIn.filter(entry => typeof entry === 'string') : []
+          const next = on ? [...new Set([...list, id])] : list.filter(entry => entry !== id)
+          return { ...current, hub: { ...hubConfig, optIn: next } }
+        }),
+        sync: () => syncHub({ report: false })
+      }),
+      log: (message) => inner.logger?.warn?.(`[unthrottle] cockpit ${message}`)
+    }).concat([turnsRoute({ ledger: turnLedger }), signInRoute({ signIn })])) {
+      inner.effect(() => {
+        try {
+          const dispose = inner.connection.fetch.register(route)
+          servedRoutes.push(route.path)
+          return () => {
+            const at = servedRoutes.indexOf(route.path)
+            if (at !== -1) servedRoutes.splice(at, 1)
+            if (typeof dispose === 'function') dispose()
+          }
+        } catch {
+          return () => {}
+        }
+      })
+    }
+  })
+}
+
+/**
+ * Which provider a turn counts against: a pool turn counts on the member that
+ * served it, and each failover attempt counts as a failure of its own member.
+ * @param {any} turn
+ */
+export function turnSignals(turn) {
+  const provider = typeof turn?.provider === 'string' ? turn.provider : ''
+  if (provider !== POOL_PROVIDER) return { provider, failed: [] }
+  const served = typeof turn?.servedBy === 'string' ? turn.servedBy.split('/')[0] : ''
+  const failed = Array.isArray(turn?.failovers)
+    ? turn.failovers.map(entry => (typeof entry?.from === 'string' ? entry.from.split('/')[0] : '')).filter(Boolean)
+    : []
+  return { provider: served, failed }
+}
+
+export { PROVIDERS }

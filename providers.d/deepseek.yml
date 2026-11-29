@@ -1,0 +1,15 @@
+# DeepSeek serves text-only chat completions; images become a text placeholder
+# instead of an HTTP 400. The harness ships its own "deepseek" route that reads
+# the same DEEPSEEK_API_KEY ref, so this descriptor stays out of the way
+# (native) unless it is listed in hub.optIn.
+id: deepseek
+name: DeepSeek
+protocol: openai-chat
+baseUrl: https://api.deepseek.com/v1
+auth:
+  type: api-key
+  env: DEEPSEEK_API_KEY
+native: true
+chat:
+  images: false
+docs: https://api-docs.deepseek.com/

@@ -1,0 +1,14 @@
+# Google Antigravity through Cloud Code Assist. The route is OAuth-only: the
+# vendor does not document API keys for it, and third-party clients carry an
+# account-level TOS risk, so the policy keeps it off unless explicitly enabled.
+id: antigravity
+name: Google Antigravity
+protocol: gemini
+baseUrl: https://cloudcode-pa.googleapis.com
+preset:
+  type: oauth
+  provider: antigravity
+  policy: tos-risk
+  transport: subscription
+docs: https://github.com/google-gemini/gemini-cli/issues/30320
+notes: Third-party clients may be blocked with 403 TOS_VIOLATION; disabled by default.

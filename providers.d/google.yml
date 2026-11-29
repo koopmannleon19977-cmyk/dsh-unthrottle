@@ -1,0 +1,11 @@
+# Google's Generative Language API. Gemini accepts the key in `x-goog-api-key`
+# and streams `models/{model}:streamGenerateContent` as SSE.
+id: google
+name: Google Gemini
+protocol: gemini
+baseUrl: https://generativelanguage.googleapis.com/v1beta
+auth:
+  type: api-key
+  env: GEMINI_API_KEY
+  header: x-goog-api-key
+docs: https://ai.google.dev/api/generate-content

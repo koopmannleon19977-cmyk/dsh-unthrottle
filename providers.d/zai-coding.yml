@@ -1,0 +1,28 @@
+# Z.ai GLM Coding Plan, international endpoint. Z.ai limits plan usage to the
+# coding tools it lists, so the policy keeps this route off until it is listed
+# in hub.optIn.
+id: zai-coding
+name: Z.ai GLM Coding Plan
+protocol: openai-chat
+baseUrl: https://api.z.ai/api/coding/paas/v4
+auth:
+  type: api-key
+  env: ZAI_API_KEY
+policy: tos-risk
+chat:
+  images: false
+models:
+  - id: glm-5.4
+    name: GLM-5.4
+    input:
+      - text
+  - id: glm-5.3
+    name: GLM-5.3
+    input:
+      - text
+  - id: glm-5.3-flash
+    name: GLM-5.3 Flash
+    input:
+      - text
+docs: https://docs.z.ai/devpack/tool/others
+notes: Plan terms restrict usage to listed tools; enable with hub.optIn [zai-coding] after reading them.

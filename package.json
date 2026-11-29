@@ -1,0 +1,115 @@
+{
+  "name": "dsh-unthrottle",
+  "version": "1.1.3",
+  "private": false,
+  "description": "Unthrottle: every model plan and key you have as native DeepSeek Harness routes, with a failover pool that keeps working when one hits its rate limit.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "bin",
+    "providers.d",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    },
+    "market": {
+      "name": {
+        "en": "Unthrottle"
+      },
+      "description": {
+        "en": "Every model plan and API key you already pay for as native DSH routes, with a failover pool that keeps working when one hits its rate limit."
+      },
+      "category": "providers",
+      "icon": "./icon.svg",
+      "tags": [
+        "providers",
+        "subscriptions",
+        "oauth",
+        "rate-limit",
+        "failover",
+        "pool"
+      ],
+      "defaultProviders": [
+        "anthropic",
+        "xai",
+        "openai"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-credentials": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.1.7-rc.2 || ^0.2.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.18.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-credentials": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.1 <0.3.0-0",
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check client.js && node --test",
+    "coverage": "node scripts/coverage-check.mjs",
+    "typecheck": "pwsh -NoProfile -File scripts/typecheck.ps1",
+    "build:public": "node scripts/build-public.mjs",
+    "pack:public": "node scripts/build-public.mjs && npm pack ./dist/public --pack-destination dist",
+    "smoke": "node bin/smoke.mjs",
+    "login": "node bin/login.mjs",
+    "providers": "node bin/providers.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "unthrottle",
+    "rate-limit",
+    "failover",
+    "llm-router",
+    "subscriptions"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/koopmannleon19977-cmyk/dsh-unthrottle.git"
+  },
+  "homepage": "https://github.com/koopmannleon19977-cmyk/dsh-unthrottle",
+  "bugs": {
+    "url": "https://github.com/koopmannleon19977-cmyk/dsh-unthrottle/issues"
+  },
+  "bin": {
+    "dsh-unthrottle": "bin/unthrottle.mjs"
+  },
+  "license": "MIT",
+  "edition": "public"
+}

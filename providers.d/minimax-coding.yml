@@ -1,0 +1,19 @@
+# MiniMax Coding Plan through its Anthropic-compatible endpoint. MiniMax extends
+# the Messages format in places, so a first call should be checked with
+# "node bin/providers.mjs test minimax-coding" before relying on it.
+id: minimax-coding
+name: MiniMax Coding Plan
+protocol: anthropic-messages
+baseUrl: https://api.minimax.io/anthropic/v1
+auth:
+  type: api-key
+  env: MINIMAX_API_KEY
+models:
+  - id: MiniMax-M2.7
+    name: MiniMax M2.7
+    contextWindow: 204800
+    maxOutputTokens: 131072
+    input:
+      - text
+docs: https://platform.minimax.io/docs/guides/text-ai-coding-tools
+notes: Not verified live; the static model list is the fallback when /models is unavailable.

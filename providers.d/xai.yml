@@ -1,0 +1,15 @@
+# xAI's primary Responses API; the OpenAI-compatible chat endpoint stays
+# available by copying this descriptor and switching the protocol.
+id: xai
+name: xAI
+protocol: openai-responses
+baseUrl: https://api.x.ai/v1
+auth:
+  type: api-key
+  env: XAI_API_KEY
+preset:
+  type: oauth
+  provider: xai
+  policy: standard
+  transport: subscription
+docs: https://docs.x.ai/docs/api-reference

@@ -1,0 +1,11 @@
+# Together's streaming response carries usage without `stream_options`.
+id: together
+name: Together AI
+protocol: openai-chat
+baseUrl: https://api.together.xyz/v1
+auth:
+  type: api-key
+  env: TOGETHER_API_KEY
+chat:
+  streamUsage: false
+docs: https://docs.together.ai/reference/chat-completions

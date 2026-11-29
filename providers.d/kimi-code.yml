@@ -1,0 +1,20 @@
+# Kimi Code plan (Moonshot): the coding gateway speaks the Anthropic Messages
+# wire format. Kimi documents third-party tool integration with a plan API key.
+# If the gateway rejects the client identity with 403, copy this file to
+# $DSH_HOME/providers.d/kimi-code.yml and add a `headers:` block with the
+# User-Agent the Kimi docs name for your tool.
+id: kimi-code
+name: Kimi Code
+protocol: anthropic-messages
+baseUrl: https://api.kimi.com/coding/v1
+auth:
+  type: api-key
+  env: KIMI_API_KEY
+  header: x-api-key
+models:
+  - id: kimi-for-coding
+    name: Kimi for Coding (plan alias)
+    contextWindow: 262144
+    maxOutputTokens: 32768
+docs: https://kimi.com/code/docs/en
+notes: Plan key from the Kimi Code console; the model list is static because the coding gateway may not serve /models.

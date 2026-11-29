@@ -1,0 +1,13 @@
+# Cerebras' inference endpoint is text-first; sampling fields are accepted but
+# images and `stream_options` are left out.
+id: cerebras
+name: Cerebras
+protocol: openai-chat
+baseUrl: https://api.cerebras.ai/v1
+auth:
+  type: api-key
+  env: CEREBRAS_API_KEY
+chat:
+  streamUsage: false
+  images: false
+docs: https://inference-docs.cerebras.ai/api-reference/chat-completions
