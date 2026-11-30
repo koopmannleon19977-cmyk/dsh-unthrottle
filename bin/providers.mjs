@@ -125,7 +125,7 @@ async function credentialState(descriptor, keys) {
 }
 
 /**
- * @param {{ dir: string, descriptors: any[], errors: Array<{file: string, message: string}> }} registry
+ * @param {{ dir: string, descriptors: any[], origins?: Map<string, string>, errors: Array<{file: string, message: string}> }} registry
  * @param {boolean} json
  * @param {ReturnType<typeof createKeySource>} keys
  */
@@ -257,7 +257,8 @@ async function readSecret(prompt) {
   }
   return await new Promise((resolve) => {
     const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: true })
-    rl._writeToOutput = (text) => {
+    // Node's readline hides echo through this private hook; the prompt stays visible.
+    ;/** @type {any} */ (rl)._writeToOutput = (text) => {
       if (text.includes(prompt)) process.stderr.write(prompt)
     }
     rl.question(prompt, (answer) => {

@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
       stateSignedIn: 'angemeldet',
       stateSignIn: 'anmelden',
       stateBlocked: 'gesperrt',
+      stateNeedsAck: 'Bestätigung nötig',
       stateKey: 'Key hinterlegt',
       stateNoKey: 'kein Key',
       stateOptIn: 'Freigabe nötig',
@@ -137,7 +138,9 @@ window.__ModuleLoader__.load({
       reasonNative: 'DSH bringt diese Route selbst mit',
       reasonForeign: 'ein anderes Plugin belegt diese Route',
       reasonOptIn: 'braucht deine Freigabe',
+      reasonConsumerOauth: 'Abo-Route braucht deine Bestätigung',
       reasonPolicy: 'durch eine Regel ausgeschaltet',
+      ackHint: 'Anthropics Nutzungsbedingungen schließen das Weiterleiten von Anfragen über ein Verbraucher-Abo aus. Die Route erscheint erst, wenn du das in der Unthrottle-Zeile bestätigst; ein API-Key ist der konforme Weg. Die Zeile selbst bearbeitest du in cordis.patch.yml.',
       tagLive: 'live',
       tagOff: 'aus',
       tagRoute: 'Route aktiv',
@@ -207,6 +210,7 @@ window.__ModuleLoader__.load({
       stateSignedIn: 'signed in',
       stateSignIn: 'sign in',
       stateBlocked: 'blocked',
+      stateNeedsAck: 'acknowledgement needed',
       stateKey: 'key stored',
       stateNoKey: 'no key',
       stateOptIn: 'needs approval',
@@ -281,7 +285,9 @@ window.__ModuleLoader__.load({
       reasonNative: 'DSH ships this route itself',
       reasonForeign: 'another plugin owns this route',
       reasonOptIn: 'needs your approval',
+      reasonConsumerOauth: 'plan route needs your acknowledgement',
       reasonPolicy: 'turned off by a policy',
+      ackHint: "Anthropic's usage policy excludes routing requests through a consumer subscription. The route appears only after you acknowledge that in the unthrottle row; an API key is the conforming way. Edit the line in cordis.patch.yml yourself.",
       tagLive: 'live',
       tagOff: 'off',
       tagRoute: 'route active',
@@ -589,7 +595,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.2.0'
+    const VERSION = '1.3.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -679,6 +685,7 @@ window.__ModuleLoader__.load({
       'signed-in': t('stateSignedIn'),
       'sign-in': t('stateSignIn'),
       blocked: t('stateBlocked'),
+      'needs-ack': t('stateNeedsAck'),
       key: t('stateKey'),
       'no-key': t('stateNoKey'),
       'opt-in': t('stateOptIn'),
@@ -692,6 +699,7 @@ window.__ModuleLoader__.load({
       reachable: 'ok',
       blocked: 'bad',
       'sign-in': 'warn',
+      'needs-ack': 'warn',
       'opt-in': 'warn',
       offline: 'idle'
     })[state] || undefined
@@ -700,6 +708,7 @@ window.__ModuleLoader__.load({
       native: t('reasonNative'),
       foreign: t('reasonForeign'),
       'opt-in': t('reasonOptIn'),
+      'consumer-oauth': t('reasonConsumerOauth'),
       policy: t('reasonPolicy')
     })[code]
 
@@ -1112,7 +1121,13 @@ window.__ModuleLoader__.load({
               card.policy === 'tos-risk' ? t('optInRisk') : native ? t('optInNative') : t('optInHint')))
           : null,
 
-        card.kind === 'subscription' && card.signInApp
+        card.state === 'needs-ack'
+          ? h('div', { className: 'ut-root', style: { gap: '6px' } },
+            h('span', { className: 'ut-warn' }, t('ackHint')),
+            h(CommandLine, { command: `compliance: { acknowledged: [${card.account || card.id}] }`, t }))
+          : null,
+
+        card.kind === 'subscription' && card.state !== 'needs-ack' && card.signInApp
           ? h(SignIn, { card, t, again: !(card.state === 'sign-in' || card.state === 'blocked'), onDone: () => { void providerCall({ action: 'test', id: card.id }).then(answer => { if (answer && answer.status) onStatus(answer.status) }).catch(() => undefined) } })
           : null,
         card.kind === 'subscription' && card.signIn && (card.state === 'sign-in' || card.state === 'blocked')
@@ -1262,7 +1277,7 @@ window.__ModuleLoader__.load({
         const id = selected
         setSelected(undefined)
         // Give focus back to the tile that opened the panel.
-        if (id) setTimeout(() => document.querySelector(`[aria-controls="ut-detail-${id}"]`)?.focus?.(), 0)
+        if (id) setTimeout(() => /** @type {any} */ (document.querySelector(`[aria-controls="ut-detail-${id}"]`))?.focus?.(), 0)
       }, [selected])
 
       const run = useCallback(async action => {

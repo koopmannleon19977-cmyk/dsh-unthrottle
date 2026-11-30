@@ -15,17 +15,21 @@ import { createTurnLedger, turnsRoute } from './lib/cockpit/turns.js'
 import { createRoiLedger, roiPath } from './lib/cockpit/roi.js'
 import { SIGNIN_PROVIDERS, createSignIn, signInRoute } from './lib/cockpit/signin.js'
 import { BUILD_EDITION, resolveEdition, subscriptionProviders } from './lib/edition.js'
+import { acknowledgementMissing, patchLine } from './lib/compliance.js'
 import { providerActions } from './lib/cockpit/providers.js'
 import { CREDENTIAL_PROVIDERS, GrantStore, LEGACY_RECORD_SCOPE, RECORD_SCOPE, legacyGrantFile, migrateLegacyGrants, migrateRecordScope } from './lib/credentials.js'
 import { accountsPath, createAccountIndex } from './lib/accounts.js'
 import { createHubAdapterClass, hubProviderRoutes, probeLocal } from './lib/hub/adapter.js'
+import { presetNeedsAcknowledgement } from './lib/hub/policy.js'
 import { createLatencyBook } from './lib/latency.js'
 import { createKeySource } from './lib/hub/keys.js'
 import { DEFAULT_POOLS, POOL_PROVIDER, RoutingLedger, normalizePools } from './lib/hub/pool.js'
+import { createRepair } from './lib/repair.js'
+import { createHealth } from './lib/hub/breaker.js'
 import { createPoolStatus } from './lib/hub/pool-status.js'
 import { loadRegistry } from './lib/hub/registry.js'
 import { forecastFull, planUtilizationOf } from './lib/usage.js'
-import { ALERT_EVENTS, DEFAULT_MIN_INTERVAL_MINUTES, createNotifier } from './lib/alerts.js'
+import { ALERT_EVENTS, DEFAULT_MIN_INTERVAL_MINUTES, createNotifier, createOverageGate } from './lib/alerts.js'
 
 const { LlmAdapter, LlmError, attributionHeaders } = dshLlm
 /** Optional in older runtimes; text-only pool members get image placeholders through it. */
@@ -60,6 +64,11 @@ export const Config = z.object({
   }).description('Per-provider route toggles. A provider registers only when enabled AND backed by a stored grant.'),
   routes: z.union([z.const('hub'), z.const('legacy')]).default('hub')
     .description('Route registration. hub (default) serves subscriptions through the registry presets and keeps the verified provider modules as their transport; legacy keeps the direct subscription routes and only adds BYOK hub routes.'),
+  compliance: z.object({
+    acknowledged: z.array(z.string()).default([])
+      .description('Consumer-plan OAuth routes you have acknowledged by provider id, e.g. [anthropic]. A route listed in its descriptor as consumer-oauth stays unregistered until its provider appears here; an API key is the conforming path. "dsh-unthrottle ack <provider>" prints the line.')
+  }).default({ acknowledged: [] })
+    .description('Acknowledgement for consumer-plan OAuth routes. Unacknowledged routes are reported as needs-ack in the cockpit; presets.<id>: true cannot replace this.'),
   hub: z.object({
     enabled: z.boolean().default(true)
       .description('Register descriptors from providers.d as model routes.'),
@@ -72,8 +81,10 @@ export const Config = z.object({
     dirs: z.array(z.string()).default([])
       .description('Extra descriptor directories; $DSH_HOME/providers.d is always read. A user descriptor replaces the bundled one with the same id.'),
     localProbe: z.boolean().default(true)
-      .description('Register keyless loopback endpoints (Ollama, LM Studio) only while they answer; checked every 60 seconds.')
-  }).default({ enabled: true, providers: [], presets: true, optIn: [], dirs: [], localProbe: true })
+      .description('Register keyless loopback endpoints (Ollama, LM Studio) only while they answer; checked every 60 seconds.'),
+    prepaid: z.array(z.string()).default(['deepseek-account'])
+      .description('Route ids whose calls are already paid for outside the API, e.g. the native DeepSeek route (deepseek-account). Their pool members count as cost $0 in cheapest-adequate, are never counted toward monthlyCapUsd and are never moved behind it as an API last resort.')
+  }).default({ enabled: true, providers: [], presets: true, optIn: [], dirs: [], localProbe: true, prepaid: ['deepseek-account'] })
     .description('Provider hub. A descriptor whose id is claimed by a legacy subscription route stays with that route.'),
   presets: z.object({
     anthropic: z.boolean().default(true).description('Enable the Anthropic subscription preset.'),
@@ -115,8 +126,8 @@ export const Config = z.object({
       .description('Credential ref name of the bearer token (resolved like API key refs), never the token itself; empty = no Authorization header.'),
     minIntervalMinutes: z.number().default(DEFAULT_MIN_INTERVAL_MINUTES)
       .description('Minimum minutes between two alerts for the same event and provider/pool.'),
-    events: z.array(z.union([z.const('quota'), z.const('blocked'), z.const('auth'), z.const('pool-exhausted')])).default([...ALERT_EVENTS])
-      .description('Which events are sent: quota (plan window spent), blocked (account-level block), auth (sign-in needed), pool-exhausted.')
+    events: z.array(z.union([z.const('quota'), z.const('overage'), z.const('blocked'), z.const('auth'), z.const('pool-exhausted')])).default([...ALERT_EVENTS])
+      .description('Which events are sent: quota (plan window spent), overage (calls draw from billed extra usage, once per billing boundary), blocked (account-level block), auth (sign-in needed), pool-exhausted.')
   }).default({ url: '', token: '', minIntervalMinutes: DEFAULT_MIN_INTERVAL_MINUTES, events: [...ALERT_EVENTS] })
     .description('Optional push alerts when a route locks. Messages carry provider/pool, model, window, reset time and error code only.')
 })
@@ -229,13 +240,34 @@ export function credentialRecords(credentials) {
 }
 
 /**
+ * The unthrottle row config, as `Config` accepts it and the registration code
+ * reads it. Values arrive after schema validation, so every field is optional
+ * here and its default lives in the schema.
+ *
+ * @typedef {object} PluginConfig
+ * @property {Record<string, { enabled?: boolean }>} [providers]
+ * @property {'hub'|'legacy'} [routes]
+ * @property {{ enabled?: boolean, providers?: string[], presets?: boolean, optIn?: string[], dirs?: string[], localProbe?: boolean, prepaid?: string[] }} [hub]
+ * @property {Record<string, boolean>} [presets]
+ * @property {{ enabled?: boolean }} [pool]
+ * @property {Array<{ id: string, name?: string, members: string[], routing?: string, monthlyCapUsd?: number }>} [pools]
+ * @property {'summarized'|'omitted'} [claudeThinkingDisplay]
+ * @property {'auto'|'5m'|'1h'} [claudeCacheTtl]
+ * @property {Record<string, number>} [planPrices]
+ * @property {'private'|'public'} [edition]
+ * @property {string[]} [roiExtraProviders]
+ * @property {object} [alerts]
+ * @property {{ acknowledged?: string[] }} [compliance]
+ */
+
+/**
  * Register one LLM route per subscription provider that is enabled in the
  * row's config and has a grant record. Grants from 0.2–0.4 are moved into
  * records first; a record written later (a CLI sign-in) registers its route
  * without a restart.
  *
  * @param {any} ctx
- * @param {{ providers?: Record<string, { enabled?: boolean }>, claudeThinkingDisplay?: 'summarized'|'omitted', claudeCacheTtl?: 'auto'|'5m'|'1h' }} [config]
+ * @param {PluginConfig} [config]
  */
 export async function apply(ctx, config = {}) {
   activeContext = ctx
@@ -243,6 +275,7 @@ export async function apply(ctx, config = {}) {
   const edition = resolveEdition(BUILD_EDITION, config?.edition)
   if (edition === 'public') ctx.logger?.info?.('[unthrottle] public edition: no Claude subscription route, no Claude sign-in')
   // One list for the flow and the tile flag: a button must never offer what the host refuses.
+  /** @type {string[]} */
   const signedIn = subscriptionProviders(SIGNIN_PROVIDERS, edition)
   const records = credentialRecords(ctx.credentials)
   // Named accounts are stored beside the default grant; the index decides which
@@ -265,6 +298,13 @@ export async function apply(ctx, config = {}) {
       return notifier.notify({ ...event, ...(window ? { window } : {}), ...(resetAt ? { resetAt } : {}) })
     }
     return notifier.notify(event)
+  }
+  // The plan headers repeat the same overage reading on every call; only a new
+  // billing boundary is news, so the gate remembers the last one per account.
+  const overageGate = createOverageGate()
+  const noteOverage = (/** @type {string} */ key) => {
+    const event = overageGate.event(key, usage.get(key))
+    if (event) void notifier.notify(event)
   }
   const store = new GrantStore({ records, accounts, onAlert: raiseAlert })
   // API list-price value of what each subscription served this month.
@@ -294,6 +334,7 @@ export async function apply(ctx, config = {}) {
     onUsage: recordUsage,
     onRateLimit: (provider, headers) => {
       usage.record(provider, headers)
+      noteOverage(provider)
       const warning = rateLimitWarning(headers)
       if (!warning) return
       const now = Date.now()
@@ -329,7 +370,7 @@ export async function apply(ctx, config = {}) {
   let legacyChain = Promise.resolve()
   const registerLegacy = (/** @type {boolean} */ logMissing) => {
     legacyChain = legacyChain.then(async () => {
-      const { withGrant, withoutGrant } = await routeSelection(store, config)
+      const { withGrant, withoutGrant, needsAck } = await routeSelection(store, config)
       const added = withGrant.filter(provider => !legacyRegistered.has(provider))
       if (added.length) {
         ctx.effect(() => {
@@ -343,6 +384,9 @@ export async function apply(ctx, config = {}) {
         ctx.logger?.info?.(`[unthrottle] subscription routes registered: ${added.join(', ')}`)
       }
       if (logMissing) {
+        for (const provider of needsAck) {
+          ctx.logger?.info?.(`[unthrottle] ${provider} subscription route waits for your acknowledgement; add ${patchLine(provider)} to the unthrottle row config`)
+        }
         for (const provider of withoutGrant) {
           ctx.logger?.info?.(`[unthrottle] ${provider} is enabled but has no grant; run "node bin/login.mjs login ${provider}"`)
         }
@@ -367,20 +411,12 @@ export async function apply(ctx, config = {}) {
   const turnLedger = createTurnLedger()
   // Time to the first streamed chunk per provider, for the ROI card.
   const latency = createLatencyBook()
-  // Which members answered and which failed, for the health signals.
-  const outcomes = new Map()
-  const recordOutcome = (provider, ok) => {
-    if (typeof provider !== 'string' || !provider) return
-    const entry = outcomes.get(provider) || { ok: 0, failed: 0 }
-    if (ok) entry.ok += 1
-    else entry.failed += 1
-    outcomes.set(provider, entry)
-  }
-  const failureRateOf = (provider) => {
-    const entry = outcomes.get(provider)
-    if (!entry || entry.ok + entry.failed < 4) return undefined
-    return entry.failed / (entry.ok + entry.failed)
-  }
+  // Which members answered and which failed, for the health signals: only the
+  // last 15 minutes count, so an outage that ended hours ago stops ranking a
+  // healthy member as unreliable.
+  const health = createHealth()
+  const recordOutcome = (provider, ok) => health.record(provider, ok)
+  const failureRateOf = (provider) => health.failureRate(provider)
   const forecastMinutesOf = (provider) => {
     const snapshot = usage.get(provider)
     if (!snapshot) return undefined
@@ -418,6 +454,9 @@ export async function apply(ctx, config = {}) {
         claudeCacheTtl: config?.claudeCacheTtl || 'auto',
         onRateLimit: (provider, headers) => {
           usage.record(provider, headers)
+          noteOverage(provider)
+          // A changed plan band updates the model-picker badge of its route.
+          hub?.notePlanReading?.(provider)
           const warning = rateLimitWarning(headers)
           if (!warning) return
           const now = Date.now()
@@ -436,6 +475,9 @@ export async function apply(ctx, config = {}) {
         // The fullest plan window each subscription last reported; a spent or
         // rejected status counts as full.
         planUtilization: (provider) => planUtilizationOf(usage.get(provider)),
+        // The badge also shows which plan window is the fullest and whether it
+        // draws on extra usage, so the adapter reads the whole snapshot.
+        planReading: (provider) => usage.get(provider),
         signals: {
           latencyP95: (provider) => latency.p95(provider),
           forecastMinutes: (provider) => forecastMinutesOf(provider),
@@ -443,10 +485,20 @@ export async function apply(ctx, config = {}) {
         },
         decisions: routingLedger,
         onAlert: raiseAlert,
+        // The host re-reads a route's model listing on this event; the adapter
+        // keeps the choice of when to ask, so it stays host-agnostic.
+        onModelsChanged: (provider) => {
+          try {
+            ctx.emit?.('llm/models-updated', provider)
+          } catch {
+            // the listing refreshes on the next event
+          }
+        },
         // A route whose key resolves bills that key even when it has a preset.
         isKeyed: (id) => liveKeyed.has(id),
         apiSpendUsd: (providers) => roi.apiSpendUsd(providers),
         onPoolEvent: (pool, event) => {
+          hub?.notePoolCooling?.()
           const changed = poolStatus.record(pool, event)
           if (event.type === 'served') {
             if (changed) ctx.logger?.info?.(`[unthrottle] pool ${pool}: served by ${event.member.key}`)
@@ -614,6 +666,20 @@ export async function apply(ctx, config = {}) {
   ctx.on('llm/adapters-updated', () => {
     void syncHub({ report: false })
   })
+  // A failure the harness reports after a stream ended gets one repair from
+  // this plugin: a rejected subscription grant is renewed once, and a pool
+  // walks once more while another member is available. Everything else goes
+  // to the next listener, so dsh-llm-retry keeps its own policy and backoff.
+  const repair = createRepair({ book: hub?.cooldowns, store, pools })
+  ctx.on('agent/request-error', async (event, next) => {
+    let decision
+    try {
+      decision = await repair(event)
+    } catch {
+      decision = undefined
+    }
+    return decision ?? next()
+  })
   if (localDescriptors.length > 0 && config?.hub?.localProbe !== false) {
     ctx.effect(() => {
       const timer = setInterval(() => { void syncHub({ probe: true, report: false }) }, LOCAL_PROBE_INTERVAL_MS)
@@ -651,8 +717,25 @@ export async function apply(ctx, config = {}) {
   // The cockpit: one exact route the plugin's own page reads and posts to. It
   // exists only where the profile carries a Web server, so a headless run
   // serves nothing; DSH answers these routes to owner peers alone.
+  /**
+   * Consumer-plan OAuth routes the row still has to acknowledge: the hub list
+   * from its descriptors, the legacy list from lib/compliance.js. The public
+   * edition has no such route and asks for nothing.
+   */
+  const unacknowledged = () => {
+    /** @type {Set<string>} */
+    const out = new Set()
+    for (const descriptor of hubRegistry.descriptors) {
+      if (presetNeedsAcknowledgement(descriptor, config)) out.add(descriptor.preset.provider)
+    }
+    for (const provider of enabledProviders(config)) {
+      if (acknowledgementMissing(provider, config)) out.add(provider)
+    }
+    return [...out]
+  }
   const buildStatusNow = () => withRoi(buildStatus(statusInput({
     descriptors: hubRegistry.descriptors,
+    unacknowledged: unacknowledged(),
     hub,
     pools,
     poolStatus,
@@ -690,11 +773,15 @@ export async function apply(ctx, config = {}) {
   const actions = {
     async recheck() {
       await syncHub({ probe: true, report: true })
-      return { pools: pools.length }
+      // The tool can be gone on a host that changed its registries; the page
+      // still needs to hear that instead of showing a clean cockpit.
+      return { pools: pools.length, selfcheck: selfcheck() }
     },
     resetCooldowns() {
       const cleared = hub?.cooldowns ? hub.cooldowns.entries.size : 0
-      hub?.cooldowns?.entries.clear()
+      // The streaks decide the next wait; clearing only the entries would let
+      // the next failure start at the escalated length.
+      hub?.cooldowns?.reset?.()
       return { cleared }
     }
   }
@@ -708,6 +795,7 @@ export async function apply(ctx, config = {}) {
   /** @type {string[]} */
   const servedRoutes = []
   let toolRegistered = false
+  let toolWarningLogged = false
   const selfcheck = () => {
     let clientModule = 'unknown'
     try {
@@ -717,7 +805,12 @@ export async function apply(ctx, config = {}) {
       clientModule = 'unknown'
     }
     return {
-      host: { routes: [...servedRoutes], tool: toolRegistered, clientModule },
+      host: {
+        routes: [...servedRoutes],
+        tool: toolRegistered,
+        clientModule,
+        problems: toolRegistered ? [] : ['tool-not-registered']
+      },
       client: clientReports.snapshot()
     }
   }
@@ -725,10 +818,19 @@ export async function apply(ctx, config = {}) {
   // The agent reads the same snapshot and runs the same repairs as the page.
   ctx.inject(['tools'], (inner) => {
     if (!ownsRoutes(ctx.fiber?.entry?.options?.id, ROW_ID)) return
-    if (typeof inner.tools?.register !== 'function') return
+    if (typeof inner.tools?.register !== 'function') {
+      // DSH 0.2.3 moves the tool registries. A missing hook must not look like
+      // a healthy plugin: say it once and let the selfcheck carry the problem.
+      if (!toolWarningLogged) {
+        toolWarningLogged = true
+        ctx.logger?.warn?.('[unthrottle] tool-not-registered: this host exposes no tools.register, so unthrottle_status is unavailable')
+      }
+      return
+    }
     inner.effect(() => {
       const dispose = inner.tools.register(statusTool({ build: buildStatusNow, actions, selfcheck }))
       toolRegistered = true
+      toolWarningLogged = false
       return () => {
         toolRegistered = false
         if (typeof dispose === 'function') dispose()

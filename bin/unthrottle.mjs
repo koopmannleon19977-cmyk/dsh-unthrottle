@@ -15,9 +15,30 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { CLAUDE } from '../lib/provider-auth.js'
+import { AUP_URL, CONSUMER_OAUTH, patchLine } from '../lib/compliance.js'
 import { isEntryPoint } from './entry-point.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
+
+/**
+ * The acknowledgement line for a consumer-plan route. The command writes
+ * nothing: the config belongs to the profile the human edits.
+ * @param {string} [provider]
+ * @returns {string}
+ */
+export function ackText(provider = 'anthropic') {
+  const id = String(provider || '').trim().toLowerCase()
+  if (!CONSUMER_OAUTH.includes(id)) {
+    throw new TypeError(`no consumer-plan route needs an acknowledgement for "${String(provider || '').slice(0, 32)}"; known: ${CONSUMER_OAUTH.join(', ')}`)
+  }
+  return [
+    "Add this line to the unthrottle row's config in cordis.patch.yml (this command writes nothing):",
+    `  ${patchLine(id)}`,
+    '',
+    'The route registers after the profile reloads. An API-key route needs no acknowledgement.',
+    `Terms: ${AUP_URL}`
+  ].join('\n')
+}
 
 /**
  * The subcommand table. `args` are appended before the command line, so the
@@ -44,7 +65,7 @@ const COMMANDS = {
  * @returns {string}
  */
 export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
-  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage'] : []), 'test', 'providers', 'smoke']
+  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'smoke']
   return [
     `usage: dsh-unthrottle <${commands.join(' | ')}> [arguments]`,
     '',
@@ -54,7 +75,7 @@ export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
     '  switch <provider> <slot>     activate a named account (default for the unnamed one)',
     '  doctor                       auth diagnostics; checks the credential ACL on Windows',
     '  migrate                      move legacy grants and account copies',
-    ...(claude ? ['  usage [provider]             plan windows from the last reading'] : []),
+    ...(claude ? ['  usage [provider]             plan windows from the last reading', '  ack <provider>               print the consumer-plan acknowledgement line (writes nothing)'] : []),
     '  test <provider>              live catalog of one provider',
     '  providers [args]             registry, key set/unset, list, pool (default: list)',
     '  smoke <provider> <model> [flags]   live probe of one model',
@@ -86,6 +107,15 @@ function main(argv) {
   if (argv[0] === '-h' || argv[0] === '--help' || argv[0] === 'help') {
     console.log(USAGE)
     return 0
+  }
+  if (argv[0] === 'ack') {
+    try {
+      console.log(ackText(argv[1]))
+      return 0
+    } catch (error) {
+      console.error(`dsh-unthrottle: ${error instanceof Error ? error.message : String(error)}`)
+      return 2
+    }
   }
   const target = dispatch(argv)
   if (!target) {

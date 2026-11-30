@@ -15,7 +15,7 @@ without a second subscription client per account.
 
 ![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
 
-Status: `1.2.0`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.3.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -188,10 +188,12 @@ node bin/smoke.mjs xai grok-4.7
 On startup the plugin moves grants that 0.2–0.4 kept in the `ABO_PROVIDERS_*`
 refs or in `$DSH_HOME/abo-providers.json` into records, without overwriting an
 existing record, and then removes those copies. A refresh token the provider
-rejects ends in an `AUTH` error naming the login command and leaves the record
-untouched; a transient refresh failure keeps a still valid access token and
-waits 30 s before the next attempt. A refresh that gets no complete token
-response within 25 s counts as transient and frees the lock. A `403
+rejects ends in an `AUTH` error naming the login command; when the token
+endpoint names `invalid_grant` or `refresh_token_reused`, the dead grant is
+blocked in its record, so the plugin sends nothing for it until a new sign-in
+replaces the record. A transient refresh failure keeps a still valid access
+token and waits 30 s before the next attempt. A refresh that gets no complete
+token response within 25 s counts as transient and frees the lock. A `403
 TOS_VIOLATION` from Antigravity blocks the provider in its record until the next
 `login antigravity`.
 
@@ -235,6 +237,7 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
       optIn: []          # tos-risk/manual key plans and native ids, e.g. [zai-coding]
       dirs: []           # extra descriptor dirs; $DSH_HOME/providers.d is always read
       localProbe: true   # register Ollama / LM Studio only while they answer
+      prepaid: [deepseek-account]  # routes paid outside the API: $0 for cheapest-adequate, never under the cap
     pool:
       enabled: true
     pools:               # failover pools under the "pool" route
@@ -266,7 +269,11 @@ month reaches it, they are tried only as the last resort, after every other
 member. The `providers.mjs`/agent status line shows the policy and
 `cap $<spent> of $<cap>`. Calls on other adapters' routes are not counted
 toward the cap. A plain member uses the active account of its provider; a
-pinned member (`provider@slot/model`) always uses that account.
+pinned member (`provider@slot/model`) always uses that account. Routes named in
+`hub.prepaid` (default `[deepseek-account]`, the harness's own DeepSeek route)
+are already paid for outside the API: their members count as $0 in
+`cheapest-adequate`, are never counted toward `monthlyCapUsd` and are never
+moved behind it as an API last resort; an explicit list replaces the default.
 
 With `routes: hub` a descriptor registers when its key resolves (harness
 credential store first, then the environment), when a keyless loopback server
@@ -307,10 +314,18 @@ hands the same request to the next member; a malformed request (for example
 HTTP 400) returns at once. After output has started a failure is the call's
 failure. A failed member cools down: the provider's `Retry-After` when given
 (capped at 6 h), otherwise 60 s for rate limits, 15 min for quota, 5 min for
-auth, 1 h for an unknown model and 30 s for transient errors; account-level
-failures cool the whole provider. When every member is cooling, the one that
+auth, 1 h for an unknown model, 30 s for transient errors and 15 s for an
+overloaded model (HTTP 529 or an in-stream `overloaded_error`, which cools only
+that model). A member that fails again after its cooldown ended waits twice as
+long, with up to 20 % jitter, until 15 quiet minutes reset the streak; failures
+while it is still cooling count as one episode. Account-level failures cool the
+whole provider. When every member is cooling, the one that
 recovers first is tried. The pool's model metadata is the conservative merge of
-its members (smallest context window and output limit). Hub members receive
+its members (smallest context window and output limit); a capability the members
+do not all share is not claimed, so a pool reports `toolUpdate` only when every
+member reports the same mode, while image input is the union: the pool advertises
+images when at least one available member accepts them, and only an all-text-only
+pool lists text alone. Hub members receive
 the nearest reasoning effort they support and image placeholders when they are
 text-only; members on other harness routes run with their route's default
 effort, and the harness projects images for them from that route's metadata. Failovers are logged as
@@ -345,15 +360,18 @@ node bin/providers.mjs pool --json
 
 ### Alerts
 
-Optional push alerts when a route locks, off by default. Four events exist:
+Optional push alerts when a route locks, off by default. Five events exist:
 `quota` (a subscription plan window is spent, the same condition that raises
-the harness QUOTA notice), `blocked` (an account-level block was recorded on a
-grant), `auth` (a refresh failed terminally, for example `invalid_grant`, and a
-new sign-in is needed) and `pool-exhausted` (no pool member could serve a
-call). Each is one ntfy-compatible HTTP POST: a short plain-text body plus the
-headers `Title`, `Priority` (`high` for blocked, auth and pool-exhausted,
-`default` for quota) and `Tags`, and `Authorization: Bearer <token>` when a
-token is set. A generic webhook receives the same POST.
+the harness QUOTA notice), `overage` (the plan headers report
+`representative-claim: overage`, so calls draw from billed extra usage; sent
+once per billing boundary, not once per call), `blocked` (an account-level block
+was recorded on a grant), `auth` (a refresh failed terminally, for example
+`invalid_grant`, and a new sign-in is needed) and `pool-exhausted` (no pool
+member could serve a call). Each is one ntfy-compatible HTTP POST: a short
+plain-text body plus the headers `Title`, `Priority` (`high` for blocked, auth,
+overage and pool-exhausted, `default` for quota) and `Tags`, and
+`Authorization: Bearer <token>` when a token is set. A generic webhook receives
+the same POST.
 
 ```yaml
 - id: unthrottle
@@ -363,7 +381,7 @@ token is set. A generic webhook receives the same POST.
       url: https://ntfy.sh/my-unthrottle-topic
       token: NTFY_TOKEN        # credential ref name, resolved like API key refs; empty = no header
       minIntervalMinutes: 30   # per (event, provider/pool)
-      events: [quota, blocked, auth, pool-exhausted]
+      events: [quota, overage, blocked, auth, pool-exhausted]
 ```
 
 The token is looked up like an API key ref: the DSH credential store first,
@@ -493,6 +511,14 @@ routes and leaves the hub with BYOK only. The key is read on every call, so
 rotating it needs no restart; adding a key for a descriptor that had none needs
 one.
 
+The model picker shows a live badge on the routes and pools it lists. A
+subscription route reports its fullest plan window (`5h 82 %`, warning tone from
+80 %), `overage` (`Überzug`) while the plan draws on extra usage; a pool row
+shows `paused` (`Pause`) when every member is cooling, otherwise its routing
+policy. The listing is refreshed when a reading crosses a band (under 80 %,
+80–94 %, 95 % and overage) or a pool's cooling state changes, at most once per
+30 seconds per provider.
+
 ### OAuth presets
 
 A descriptor may carry an OAuth preset next to its BYOK auth:
@@ -577,6 +603,25 @@ lib/providers/openai.js       Responses API via ChatGPT plan (preview contract, 
 lib/providers/antigravity.js  Cloud Code Assist (Gemini-only, thoughtSignature replay, parallel tool merge, TOS block flag)
 bin/                          status, sign-in, live catalog test, doctor, migrate, smoke probes, provider registry
 ```
+
+## DSH 0.2.3
+
+DSH 0.2.3 moves the tool registries and raises the Node floor to
+`^24.22.3 || >=26.13.1`. Check the plugin against that build without touching
+the installed app or the real profile:
+
+```powershell
+pwsh -NoProfile -File scripts/ui-check.ps1 `
+  -DshCli <path to node_modules\@deepseek-ai\dsh\lib\bin.js> `
+  -Node <path to node.exe>
+```
+
+The script boots a throwaway `DSH_HOME`, refuses the real one, reads the target
+package's `engines.node` and refuses to boot on an older Node. Tool registration
+is honest too: `unthrottle_status` needs the host's `tools.register`, and a host
+that exposes no such hook no longer looks healthy. The cockpit action result
+carries `selfcheck.host.problems: ["tool-not-registered"]` and the log one
+`tool-not-registered` WARN, so the page and the CLI can say the tool is missing.
 
 ## Tests
 

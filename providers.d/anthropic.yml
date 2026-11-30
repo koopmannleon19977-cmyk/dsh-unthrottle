@@ -10,7 +10,7 @@ auth:
 preset:
   type: oauth
   provider: anthropic
-  policy: standard
+  policy: consumer-oauth
   transport: subscription
 docs: https://docs.anthropic.com/en/api/messages
-notes: "Anthropic's Usage Policy (since 2026-11-12) forbids routing requests through consumer plans and misrepresenting the client; such use may be billed as extra usage and accounts can be restricted. The API key route (ANTHROPIC_API_KEY) is the conforming way. See README, Limits."
+notes: "Anthropic's Usage Policy (since 2026-11-12) forbids routing requests through consumer plans and misrepresenting the client; such use may be billed as extra usage and accounts can be restricted. The API key route (ANTHROPIC_API_KEY) is the conforming way. The plan route needs compliance: { acknowledged: [anthropic] } in the unthrottle row. See README, Limits."
