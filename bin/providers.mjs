@@ -25,6 +25,7 @@ import { createKeySource } from '../lib/hub/keys.js'
 import { legacyPoolStatusPath, poolStatusPath, readPoolStatus } from '../lib/hub/pool-status.js'
 import { implementedProtocols, protocols } from '../lib/hub/protocols/index.js'
 import { loadRegistry } from '../lib/hub/registry.js'
+import { onJsonTruncated } from '../lib/sse.js'
 import { harnessCredentialsPath, loadYaml, dshHome } from './store.mjs'
 import { createFileRecordBackend } from '../lib/record-file.js'
 import { join } from 'node:path'
@@ -410,5 +411,7 @@ async function main() {
 
 const isMain = isEntryPoint(import.meta.url)
 if (isMain) {
+  // A catalog above the JSON cap is dropped; the CLI says so on stderr.
+  onJsonTruncated((message) => process.stderr.write(`warning: ${message}\n`))
   process.exitCode = await main()
 }

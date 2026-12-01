@@ -28,6 +28,7 @@ import { createRepair } from './lib/repair.js'
 import { createHealth } from './lib/hub/breaker.js'
 import { createPoolStatus } from './lib/hub/pool-status.js'
 import { loadRegistry } from './lib/hub/registry.js'
+import { onJsonTruncated } from './lib/sse.js'
 import { forecastFull, planUtilizationOf } from './lib/usage.js'
 import { ALERT_EVENTS, DEFAULT_MIN_INTERVAL_MINUTES, createNotifier, createOverageGate } from './lib/alerts.js'
 
@@ -324,6 +325,9 @@ export async function apply(ctx, config = {}) {
     if (roiProviders.has(provider) || billing === 'api') roi.record(provider, model, used, billing ? { ...extra, billing } : extra)
   }
   ctx.effect?.(() => () => { void roi.flush() })
+  // A provider JSON body above the 1 MiB cap is dropped; say so instead of
+  // leaving a silently shorter model list.
+  ctx.effect?.(() => onJsonTruncated((message) => ctx.logger?.warn?.(`[unthrottle] ${message}`)))
   /** Last plan headers each provider answered with, recorded for the cockpit. */
 
   let lastWarning = { text: '', at: 0 }
@@ -512,6 +516,8 @@ export async function apply(ctx, config = {}) {
     } catch (error) {
       ctx.logger?.warn?.(`[unthrottle] hub registry failed: ${error instanceof Error ? error.message : String(error)}`)
     }
+    // The pool badge timer must not outlive a reloaded plugin.
+    ctx.effect?.(() => () => { hub?.dispose?.() })
   }
 
   const keyedDescriptors = hubRegistry.descriptors.filter(descriptor => descriptor.auth?.type === 'api-key')

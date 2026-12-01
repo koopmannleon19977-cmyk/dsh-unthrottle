@@ -15,7 +15,7 @@ without a second subscription client per account.
 
 ![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
 
-Status: `1.3.0`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.3.1`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
