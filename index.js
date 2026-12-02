@@ -29,6 +29,7 @@ import { createHealth } from './lib/hub/breaker.js'
 import { createPoolStatus } from './lib/hub/pool-status.js'
 import { loadRegistry } from './lib/hub/registry.js'
 import { onJsonTruncated } from './lib/sse.js'
+import { createRegistrations } from './lib/openai-registration.js'
 import { forecastFull, planUtilizationOf } from './lib/usage.js'
 import { ALERT_EVENTS, DEFAULT_MIN_INTERVAL_MINUTES, createNotifier, createOverageGate } from './lib/alerts.js'
 
@@ -307,7 +308,7 @@ export async function apply(ctx, config = {}) {
     const event = overageGate.event(key, usage.get(key))
     if (event) void notifier.notify(event)
   }
-  const store = new GrantStore({ records, accounts, onAlert: raiseAlert })
+  const store = new GrantStore({ records, accounts, edition, onAlert: raiseAlert })
   // API list-price value of what each subscription served this month.
   const roi = createRoiLedger({ path: roiPath() })
   void roi.load()
@@ -796,6 +797,7 @@ export async function apply(ctx, config = {}) {
     store,
     providers: signedIn,
     sync: () => syncHub({ report: false }),
+    registrations: createRegistrations(),
     log: (message) => ctx.logger?.warn?.(`[unthrottle] ${message}`)
   })
   /** @type {string[]} */

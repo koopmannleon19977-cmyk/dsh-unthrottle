@@ -5,7 +5,8 @@
  * every write takes the same lock the running harness takes.
  *
  *   node bin/login.mjs status                 what is stored and when it expires
- *   node bin/login.mjs login <provider> [--account <name>]  sign in (anthropic | xai | antigravity)
+ *   node bin/login.mjs login <provider> [--account <name>]  sign in (anthropic | xai | openai | antigravity)
+ *   node bin/login.mjs login openai --new-registration [--account <name>]  forget that slot's kept ChatGPT app registration first
  *   node bin/login.mjs accounts [provider]    every account of a provider, its label and which is active
  *   node bin/login.mjs switch <provider> <slot>  make a named account active ("default" or "-": the unnamed one)
  *   node bin/login.mjs test <provider>        list live models with the stored grant
@@ -24,6 +25,7 @@ import * as antigravityAuth from '../lib/antigravity-auth.js'
 import { normalizeSlot } from '../lib/accounts.js'
 import { CREDENTIAL_PROVIDERS, LEGACY_RECORD_SCOPE, RECORD_SCOPE, REFRESH, legacyGrantFile, legacyRecordKey, legacyRefName, migrateLegacyGrants, migrateRecordScope, parseGrant, recordKey } from '../lib/credentials.js'
 import * as openaiAuth from '../lib/openai-auth.js'
+import { createRegistrations } from '../lib/openai-registration.js'
 import { CLAUDE, loginClaude, loginXai } from '../lib/provider-auth.js'
 import * as anthropic from '../lib/providers/anthropic.js'
 import * as antigravity from '../lib/providers/antigravity.js'
@@ -35,22 +37,23 @@ import { openStore } from './store.mjs'
 const PROVIDERS = { anthropic, xai, openai, antigravity }
 /** Providers this build can sign in; the public edition ships without the Claude OAuth client. */
 const SIGN_IN = CLAUDE.CLIENT_ID ? 'anthropic|xai|openai|antigravity' : 'xai|openai|antigravity'
-const USAGE = `usage: node bin/login.mjs [status | login <${SIGN_IN}> [--account <name>] | accounts [provider] | switch <provider> <slot> | test <provider> | doctor | usage | migrate]`
+const USAGE = `usage: node bin/login.mjs [status | login <${SIGN_IN}> [--account <name>] [--new-registration] | accounts [provider] | switch <provider> <slot> | test <provider> | doctor | usage | migrate]`
 
 /** A usage mistake: the caller gets the usage text and exit code 2. */
 class UsageError extends Error {}
 
 /**
- * The only option this CLI takes is `--account <name>`; anything else that
- * looks like an option is a usage mistake instead of being silently ignored.
- * `-` stays positional because it names the default account of `switch`.
+ * The options this CLI takes are `--account <name>` and `--new-registration`;
+ * anything else that looks like an option is a usage mistake instead of being
+ * silently ignored. `-` stays positional because it names the default account
+ * of `switch`.
  * @param {string[]} argv
- * @returns {{ positional: string[], flags: { account?: string } }}
+ * @returns {{ positional: string[], flags: { account?: string, newRegistration?: boolean } }}
  */
 export function parseCliArgs(argv) {
   /** @type {string[]} */
   const positional = []
-  /** @type {{ account?: string }} */
+  /** @type {{ account?: string, newRegistration?: boolean }} */
   const flags = {}
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -61,6 +64,8 @@ export function parseCliArgs(argv) {
       index += 1
     } else if (arg.startsWith('--account=')) {
       flags.account = arg.slice('--account='.length)
+    } else if (arg === '--new-registration') {
+      flags.newRegistration = true
     } else if (arg.startsWith('--')) {
       throw new UsageError(`unknown option: ${arg}`)
     } else {
@@ -380,12 +385,44 @@ async function commandUsage({ store }, provider = CLAUDE.CLIENT_ID ? 'anthropic'
 }
 
 /**
+ * What `login openai` hands to the SIWC sign-in for one account slot. A
+ * returning sign-in reuses the grant's issued client id, host id and retained
+ * id token. Without a grant, an earlier attempt whose exchange failed may still
+ * have registered; its kept id and host id are reused instead of registering
+ * another app. `newRegistration` forgets the kept id first, for a registration
+ * removed in ChatGPT's settings.
+ *
+ * @param {{
+ *   store: { read: (provider: string, options?: { slot?: string }) => Promise<any> },
+ *   registrations: ReturnType<typeof createRegistrations>,
+ *   slot?: string, newRegistration?: boolean, log: (message: string) => void
+ * }} input
+ */
+export async function openaiLoginInput({ store, registrations, slot, newRegistration = false, log }) {
+  const existing = await store.read('openai', slot ? { slot } : {})
+  if (newRegistration) await registrations.forget(slot)
+  const kept = existing?.clientId || newRegistration ? undefined : await registrations.read(slot).catch(() => undefined)
+  if (kept) log(`reusing the app registration ${kept.clientId.slice(0, 14)}… from an earlier attempt`)
+  return {
+    ...(existing && existing.clientId
+      ? { existing: { clientId: existing.clientId, idToken: existing.idToken, email: existing.email } }
+      : kept ? { existing: { clientId: kept.clientId } } : {}),
+    ...(existing?.hostId ? { hostId: existing.hostId } : kept?.hostId ? { hostId: kept.hostId } : {}),
+    onRegistered: async (/** @type {string} */ clientId, /** @type {string} */ hostId) => {
+      if (!await registrations.remember(slot, { clientId, hostId })) {
+        log('the issued client id has an unexpected shape and was not kept; a failed attempt will register anew')
+      }
+    }
+  }
+}
+
+/**
  * The real provider sign-in. A test replaces it through `commandLogin`'s
  * `signIn` option, so the command itself never needs the network.
  * @param {string} provider
- * @param {{ store: import('../lib/credentials.js').GrantStore, log: (message: string) => void }} context
+ * @param {{ store: import('../lib/credentials.js').GrantStore, log: (message: string) => void, newRegistration?: boolean, slot?: string }} context
  */
-async function signInLive(provider, { store, log }) {
+async function signInLive(provider, { store, log, newRegistration = false, slot }) {
   const timeoutMs = Number(process.env.DSH_ABO_OAUTH_TIMEOUT_MS) || undefined
 
   if (provider === 'anthropic') {
@@ -406,18 +443,8 @@ async function signInLive(provider, { store, log }) {
     return loginXai({ ...(timeoutMs ? { timeoutMs } : {}), log, openBrowser })
   }
   if (provider === 'openai') {
-    // A returning sign-in reuses the issued client id, the host id and the
-    // retained id token; a first sign-in registers the client dynamically.
-    const existing = await store.read(provider)
-    return openaiAuth.login({
-      ...(existing && existing.clientId
-        ? { existing: { clientId: existing.clientId, idToken: existing.idToken, email: existing.email } }
-        : {}),
-      ...(existing?.hostId ? { hostId: existing.hostId } : {}),
-      ...(timeoutMs ? { timeoutMs } : {}),
-      log,
-      openBrowser
-    })
+    const input = await openaiLoginInput({ store, registrations: createRegistrations(), slot, newRegistration, log })
+    return openaiAuth.login({ ...input, ...(timeoutMs ? { timeoutMs } : {}), log, openBrowser })
   }
   const existing = await store.read(provider)
   const client = antigravityAuth.resolveClient(existing)
@@ -434,7 +461,7 @@ async function signInLive(provider, { store, log }) {
 /**
  * @param {{ store: import('../lib/credentials.js').GrantStore }} opened
  * @param {string|undefined} provider
- * @param {{ account?: string, log?: (message: string) => void, signIn?: () => Promise<any> }} [options]
+ * @param {{ account?: string, newRegistration?: boolean, log?: (message: string) => void, signIn?: () => Promise<any> }} [options]
  * @returns {Promise<number>} exit code
  */
 export async function commandLogin({ store }, provider, options = {}) {
@@ -451,7 +478,11 @@ export async function commandLogin({ store }, provider, options = {}) {
     }
   }
 
-  const signIn = options.signIn || (() => signInLive(provider, { store, log }))
+  if (options.newRegistration && provider !== 'openai') {
+    log('--new-registration applies to openai only')
+    return 2
+  }
+  const signIn = options.signIn || (() => signInLive(provider, { store, log, newRegistration: Boolean(options.newRegistration), ...(account ? { slot: account.slot } : {}) }))
   const grant = await signIn()
 
   if (!grant.refresh) {
@@ -573,7 +604,7 @@ if (isMain) {
     const { positional, flags } = parseCliArgs(argv)
     const opened = openStore()
     if (command === 'status') process.exitCode = await commandStatus(opened)
-    else if (command === 'login') process.exitCode = await commandLogin(opened, positional[0], { account: flags.account })
+    else if (command === 'login') process.exitCode = await commandLogin(opened, positional[0], { account: flags.account, newRegistration: flags.newRegistration })
     else if (command === 'accounts') process.exitCode = await commandAccounts(opened, positional[0])
     else if (command === 'switch') process.exitCode = await commandSwitch(opened, positional[0], positional[1])
     else if (command === 'test') process.exitCode = await commandTest(opened, positional[0])

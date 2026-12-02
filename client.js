@@ -111,6 +111,8 @@ window.__ModuleLoader__.load({
       signInConfirm: 'Bestätigen',
       signInDeviceHint: 'Auf der Seite diesen Code bestätigen. Dieses Fenster merkt die Freigabe von selbst.',
       signInWaiting: 'Warte auf Freigabe …',
+      signInLoopbackHint: 'Im geöffneten Tab mit ChatGPT anmelden und die Nutzung des Abos freigeben. Dieses Fenster merkt die Anmeldung von selbst. Der Browser muss auf diesem Rechner laufen.',
+      signInLoopbackRemote: 'Diese Anmeldung braucht einen Browser auf dem Rechner, auf dem Unthrottle läuft: ChatGPT leitet auf dessen lokale Adresse zurück. Dort im Terminal anmelden:',
       signInDone: 'Angemeldet. Die Route ist gleich verfügbar.',
       signInCancel: 'Abbrechen',
       signInOrTerminal: 'Oder im Terminal:',
@@ -130,6 +132,15 @@ window.__ModuleLoader__.load({
       signInError_cancelled: 'Abgebrochen.',
       signInError_id: 'Ungültige Anfrage.',
       signInError_superseded: 'Ein neuerer Anmeldeversuch läuft bereits.',
+      signInError_declined: 'Die Anmeldung wurde im Browser abgelehnt.',
+      'signInError_no-plan': 'Die Nutzung des ChatGPT-Abos wurde nicht freigegeben. Neu anmelden und die Abo-Nutzung erlauben.',
+      signInError_registration: 'Die App-Registrierung bei OpenAI ist unvollständig. Bitte neu starten.',
+      'signInError_id-token': 'Die Identität des Kontos ließ sich nicht prüfen. Bitte neu starten.',
+      signInError_loopback: 'Der lokale Rückkanal für die Anmeldung ließ sich nicht öffnen.',
+      signInError_remote: 'Die Anmeldung wurde von einer Seite außerhalb dieses Rechners gestartet. Bitte im Terminal auf dem Host anmelden.',
+      signInError_token: 'Der Token-Tausch ist fehlgeschlagen. Bitte neu starten.',
+      'signInError_code-rejected': 'ChatGPT hat den Anmeldecode abgelehnt (invalid_grant), ohne einen Grund zu nennen. Möglicher Grund: Der ChatGPT-Plan erlaubt die Nutzung in Apps nicht (etwa Free). Ein neuer Versuch verwendet die schon angelegte App-Registrierung; OpenAI zeigt dann auf seiner Seite, ob der Plan reicht.',
+      signInError_failed: 'Die Anmeldung ist fehlgeschlagen. Bitte neu starten oder im Terminal anmelden.',
       copy: 'Kopieren',
       copied: 'Kopiert',
       tosRisk: 'Google sperrt Konten, die Antigravity in fremden Programmen nutzen (403 TOS_VIOLATION). Ein AI-Studio-Key über „Google Gemini“ ist der sichere Weg.',
@@ -258,6 +269,8 @@ window.__ModuleLoader__.load({
       signInConfirm: 'Confirm',
       signInDeviceHint: 'Confirm this code on the page. This panel notices the approval by itself.',
       signInWaiting: 'Waiting for approval …',
+      signInLoopbackHint: 'Sign in with ChatGPT in the opened tab and allow plan usage. This panel notices the sign-in by itself. The browser must run on this machine.',
+      signInLoopbackRemote: 'This sign-in needs a browser on the machine that runs Unthrottle: ChatGPT redirects to its local address. Sign in from a terminal there:',
       signInDone: 'Signed in. The route is available in a moment.',
       signInCancel: 'Cancel',
       signInOrTerminal: 'Or in a terminal:',
@@ -277,6 +290,15 @@ window.__ModuleLoader__.load({
       signInError_cancelled: 'Cancelled.',
       signInError_id: 'Invalid request.',
       signInError_superseded: 'A newer sign-in attempt is already running.',
+      signInError_declined: 'The sign-in was declined in the browser.',
+      'signInError_no-plan': 'ChatGPT plan usage was not allowed. Sign in again and allow plan usage.',
+      signInError_registration: 'The app registration with OpenAI is incomplete. Start again.',
+      'signInError_id-token': 'The account identity could not be verified. Start again.',
+      signInError_loopback: 'The local callback for the sign-in could not be opened.',
+      signInError_remote: 'The sign-in was started from a page outside this machine. Sign in from a terminal on the host.',
+      signInError_token: 'The token exchange failed. Start again.',
+      'signInError_code-rejected': 'ChatGPT rejected the sign-in code (invalid_grant) without giving a reason. A possible cause: the ChatGPT plan does not allow use in apps (Free, for example). Another attempt reuses the app registration already created; OpenAI then shows on its page whether the plan suffices.',
+      signInError_failed: 'The sign-in failed. Start again or sign in from a terminal.',
       copy: 'Copy',
       copied: 'Copied',
       tosRisk: 'Google blocks accounts that use Antigravity in third-party tools (403 TOS_VIOLATION). An AI Studio key through "Google Gemini" is the safe way.',
@@ -595,7 +617,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.3.1'
+    const VERSION = '1.4.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -783,9 +805,49 @@ window.__ModuleLoader__.load({
     }
 
     // lib/cockpit/ui/signin.js
+    /** Providers whose sign-in ends on a listener of the host, not in the browser. */
+    const LOOPBACK_SIGN_IN = new Set(['openai'])
+    /** The addresses a browser on the host uses for the cockpit. */
+    const HOST_BROWSER_ADDRESSES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+    /** The hosts an http: sign-in link may point at: the listener runs on this machine. */
+    const LOOPBACK_LINK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+    /**
+     * The flow URL as a link target, or '' when it is not one this page may open.
+     *
+     * The host builds the URL, but the page is what navigates: only `https:` and a
+     * loopback `http:` listener are acceptable, so a stored or mis-built value
+     * cannot turn into `javascript:` or send the browser to a remote http target.
+     * @param {unknown} url
+     * @returns {string}
+     */
+    function signInUrl(url) {
+      /** @type {URL} */
+      let parsed
+      try {
+        parsed = new URL(String(url || ''))
+      } catch {
+        return ''
+      }
+      if (parsed.protocol === 'https:') return parsed.toString()
+      if (parsed.protocol === 'http:' && LOOPBACK_LINK_HOSTS.has(parsed.hostname.toLowerCase())) return parsed.toString()
+      return ''
+    }
+
+    /**
+     * Whether this page runs in a browser on the DSH machine. Only such a browser
+     * can follow the loopback redirect into the listener the host opens, so
+     * anywhere else a loopback provider offers the terminal line instead.
+     */
+    function onHostBrowser() {
+      const location = window.location
+      return HOST_BROWSER_ADDRESSES.has(String((location && location.hostname) || '').toLowerCase())
+    }
+
     /**
      * Sign-in run by the host: Claude shows its authorize page and takes the
-     * pasted code back, xAI shows a device code and the host waits for approval.
+     * pasted code back, xAI shows a device code and the host waits for approval,
+     * ChatGPT redirects to a listener on the host and the page only waits.
      */
     function SignIn({ card, t, again, onDone }) {
       const [flow, setFlow] = useState(undefined)
@@ -797,9 +859,9 @@ window.__ModuleLoader__.load({
       const errorText = (key) => (key ? (t('signInError_' + key) !== 'signInError_' + key ? t('signInError_' + key) : t('errorGeneric')) : '')
       const post = (body) => request(SIGNIN_API, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 
-      // A device flow finishes on the host; poll until it is done or gone.
+      // Device and loopback flows finish on the host; poll until done or gone.
       useEffect(() => {
-        if (!flow || flow.kind !== 'device' || flow.state !== 'pending') return undefined
+        if (!flow || flow.kind === 'code' || flow.state !== 'pending') return undefined
         let alive = true
         const timer = setInterval(async () => {
           try {
@@ -832,7 +894,10 @@ window.__ModuleLoader__.load({
           const answer = await post({ action: 'start', provider: card.account, ...(label ? { account: label } : {}) })
           if (answer.body && answer.body.ok) {
             setFlow(answer.body.flow)
-            window.open(answer.body.flow.url, '_blank', 'noopener,noreferrer')
+            // Only a scheme this page may navigate to leaves it; a refused URL still
+            // shows as a pending flow, just without a new tab or a link.
+            const target = signInUrl(answer.body.flow && answer.body.flow.url)
+            if (target) window.open(target, '_blank', 'noopener,noreferrer')
           } else {
             setError((answer.body && answer.body.error) || 'device-start')
           }
@@ -868,6 +933,8 @@ window.__ModuleLoader__.load({
       }
 
       const pending = flow && flow.state === 'pending'
+      // Every link the page draws goes through the same check as `window.open`.
+      const linkUrl = flow ? signInUrl(flow.url) : ''
       return h('div', { className: 'ut-signin' },
         !pending
           ? h('div', { className: 'ut-root', style: { gap: '6px' } },
@@ -894,7 +961,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ut-row' },
               h('input', { className: 'ut-input', type: 'password', value: code, autoComplete: 'off', spellCheck: false, placeholder: t('signInCodePlaceholder'), 'aria-label': t('signInCodePlaceholder'), onChange: (event) => setCode(event.target.value) }),
               h('button', { type: 'submit', className: 'ut-btn ut-btn-primary', disabled: busy || !code }, busy ? t('working') : t('signInConfirm')),
-              h('a', { className: 'ut-link', href: flow.url, target: '_blank', rel: 'noopener noreferrer' }, t('signInOpen')),
+              linkUrl ? h('a', { className: 'ut-link', href: linkUrl, target: '_blank', rel: 'noopener noreferrer' }, t('signInOpen')) : null,
               h('button', { type: 'button', className: 'ut-btn', onClick: cancel }, t('signInCancel'))))
           : null,
         pending && flow.kind === 'device'
@@ -902,7 +969,15 @@ window.__ModuleLoader__.load({
             h('span', { className: 'ut-note' }, t('signInDeviceHint')),
             h('div', { className: 'ut-row' },
               h('code', { className: 'ut-code ut-usercode' }, flow.userCode || ''),
-              h('a', { className: 'ut-link', href: flow.url, target: '_blank', rel: 'noopener noreferrer' }, t('signInOpen')),
+              linkUrl ? h('a', { className: 'ut-link', href: linkUrl, target: '_blank', rel: 'noopener noreferrer' }, t('signInOpen')) : null,
+              h('span', { className: 'ut-sub' }, t('signInWaiting')),
+              h('button', { type: 'button', className: 'ut-btn', onClick: cancel }, t('signInCancel'))))
+          : null,
+        pending && flow.kind === 'loopback'
+          ? h('div', { className: 'ut-root', style: { gap: '6px' } },
+            h('span', { className: 'ut-note' }, t('signInLoopbackHint')),
+            h('div', { className: 'ut-row' },
+              linkUrl ? h('a', { className: 'ut-link', href: linkUrl, target: '_blank', rel: 'noopener noreferrer' }, t('signInOpen')) : null,
               h('span', { className: 'ut-sub' }, t('signInWaiting')),
               h('button', { type: 'button', className: 'ut-btn', onClick: cancel }, t('signInCancel'))))
           : null,
@@ -1062,6 +1137,11 @@ window.__ModuleLoader__.load({
       const showOptIn = card.kind === 'api-key' && (card.state === 'opt-in' || card.optedIn || card.policy === 'tos-risk' || Boolean(card.reasonCode))
       const native = card.reasonCode === 'native'
       const login = loginExpiryText(t, card.loginExpiresInS)
+      const inAppSignIn = card.kind === 'subscription' && card.state !== 'needs-ack' && Boolean(card.signInApp)
+      // A loopback provider's redirect lands on the host itself: a page opened from
+      // elsewhere would start a listener it can never reach, so the terminal line
+      // is the only offer there.
+      const hostOnlySignIn = inAppSignIn && LOOPBACK_SIGN_IN.has(card.account) && !onHostBrowser()
 
       return h('div', { id: `ut-detail-${card.id}`, className: 'ut-detail', role: 'region', 'aria-label': card.name, onKeyDown },
         h('div', { className: 'ut-detail-head' },
@@ -1127,10 +1207,15 @@ window.__ModuleLoader__.load({
             h(CommandLine, { command: `compliance: { acknowledged: [${card.account || card.id}] }`, t }))
           : null,
 
-        card.kind === 'subscription' && card.state !== 'needs-ack' && card.signInApp
+        inAppSignIn && !hostOnlySignIn
           ? h(SignIn, { card, t, again: !(card.state === 'sign-in' || card.state === 'blocked'), onDone: () => { void providerCall({ action: 'test', id: card.id }).then(answer => { if (answer && answer.status) onStatus(answer.status) }).catch(() => undefined) } })
           : null,
-        card.kind === 'subscription' && card.signIn && (card.state === 'sign-in' || card.state === 'blocked')
+        hostOnlySignIn && card.signIn
+          ? h('div', { className: 'ut-root', style: { gap: '6px' } },
+            h('span', { className: 'ut-note' }, t('signInLoopbackRemote')),
+            h(CommandLine, { command: card.signIn, t }))
+          : null,
+        card.kind === 'subscription' && card.signIn && !hostOnlySignIn && (card.state === 'sign-in' || card.state === 'blocked')
           ? h('div', { className: 'ut-root', style: { gap: '6px' } },
             h('span', { className: 'ut-note' }, card.signInApp ? t('signInOrTerminal') : `${t('signInTitle')}: ${t('signInHint')}`),
             h(CommandLine, { command: card.signIn, t }))

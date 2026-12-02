@@ -15,7 +15,7 @@ without a second subscription client per account.
 
 ![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
 
-Status: `1.3.1`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.4.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -26,9 +26,9 @@ refreshed under the store's cross-process lock, and the CLI writes through the
 same lock. The provider hub is the declarative registry plus four protocol
 families (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`)
 and an OAuth-preset layer that carries the subscription routes themselves. A
-preset with `transport: subscription` reuses the provider modules that were
-checked against the vendor endpoints, so the Cloud Code envelope and the
-ChatGPT-plan preview contract stay where they were tested; `routes: legacy`
+preset with `transport: subscription` reuses the provider modules (`anthropic`,
+`xai`, `openai`, `antigravity`), so the Cloud Code envelope and the ChatGPT-plan
+preview contract stay with the code that implements them; `routes: legacy`
 keeps the direct subscription routes as an escape hatch. API keys come from the
 harness credential store (then the environment), routes appear and disappear
 live, coding plans and local servers ship as descriptors, and the `pool` route
@@ -69,24 +69,28 @@ fails over between members when one is rate limited, out of quota or down.
 - **Failover pool.** The `pool` route holds ordered members (`provider/model`)
   and hands a request to the next member when one is rate limited, out of
   quota, unauthorised, down, silent for 60 s or empty before its first chunk.
-  A pool sets `routing` to `balanced` (default), `fastest`, `cheapest` or
-  `quota`; `cheapest` has no cost signal yet. A conversation sticks to the
-  member that served it last (60 min, at most 500 sessions) unless that member
-  is cooling or its plan is nearly spent. See [Pool (failover)](#pool-failover).
+  A pool sets `routing` to `balanced` (default), `fastest`, `cheapest`,
+  `quota` or `cheapest-adequate`; `cheapest` has no cost signal wired yet. A
+  conversation sticks to the member that served it last (60 min, at most 500
+  sessions) unless that member is cooling or its plan is nearly spent. See
+  [Pool (failover)](#pool-failover).
 - **Multi-account.** `login <provider> --account <name>` stores another grant
   per provider; `accounts` lists them and `switch` activates one. The cockpit
   shows the same list; a pool member uses the provider's active account unless
   it pins one as `provider@slot/model`.
-- **Cockpit.** The plugin page in DSH shows one tile per provider (live,
-  signed in, sign in, blocked, key), the pool chain with its last attempt order,
-  and an ROI card: calls, tokens and priced value per provider and month, prompt
-  cache hit rate (this month and over the last 50 calls, warning below 70 %),
-  time to first token p50 and p95 over the last 100 calls, and health per tile
-  (p95, failure rate, plan share) once data exists. See [Cockpit](#cockpit).
+- **Cockpit.** The plugin page in DSH shows one tile per provider with its
+  state (live, signed in, key, reachable, needs approval, acknowledgement
+  needed, sign in, no key, blocked, unreachable), the pool chain with its last
+  attempt order, and an ROI card: calls, tokens and priced value per provider
+  and month, prompt cache hit rate (this month and over the last 50 calls,
+  warning below 70 %), time to first token p50 and p95 over the last 100 calls,
+  and health per tile (p95, failure rate, plan share) once data exists. See
+  [Cockpit](#cockpit).
 - **Quota windows.** Plan windows come from the vendor's rate-limit headers
-  (standard rate-limit headers for xAI and the ChatGPT plan). A window at 90 % or more
-  logs a warning, the cockpit forecasts "full in ~n min" from the last 12
-  readings, and a spent window moves a pool member to the back.
+  (standard rate-limit headers for xAI and the ChatGPT plan). An Anthropic plan window at
+  90 % or more logs a warning in the harness log, the cockpit forecasts "full in
+  ~n min" from the last 12 readings, and a spent window moves a pool member to
+  the back.
 - **Provider hub.** 21 declarative descriptors across four protocol families;
   a user descriptor in `$DSH_HOME/providers.d` replaces a bundled one.
   See [Provider hub (BYOK)](#provider-hub-byok).
@@ -101,23 +105,23 @@ fails over between members when one is rate limited, out of quota or down.
 One Cordis plugin that registers an LLM adapter on the harness seam:
 
 ```js
-ctx.llm.registerAdapter(['anthropic', 'xai', 'openai', 'antigravity'], adapter)
+ctx.llm.registerAdapter(ids, adapter)   // hub: every available descriptor id, plus 'pool'
 ```
 
-Exactly one tool is registered on `ctx.tools`: `unthrottle_status`, which reads the
-same snapshot and runs the same repairs as the cockpit page and keeps its schema
-small, because that schema rides along with every request. Once a route is
-registered, the provider
-behaves like any other: selectable per session, per agent, and per subagent, and
-visible in the model picker with its own context window, image policy, retry
-policy, and reasoning levels.
+`routes: legacy` registers only the enabled subscription providers that carry a
+grant. Exactly one tool is registered on `ctx.tools`: `unthrottle_status`, which
+reads the same snapshot and runs the same repairs as the cockpit page and keeps
+its schema small, because that schema rides along with every request. Once a
+route is registered, the provider behaves like any other: selectable per
+session, per agent, and per subagent, and visible in the model picker with its
+own context window, image policy, retry policy, and reasoning levels.
 
 ## Status
 
 | Provider | Route | Protocol | Live catalog (checked 2026-11-29) | Multi-turn + tools | Images |
 |---|---|---|---|---|---|
 | SuperGrok / X Premium | `xai` | Responses API (`/v1/responses`) | live, 7 chat models (filters `imagine-*`) | **verified** (`encrypted_content` replay) | `input_image` |
-| ChatGPT plan | `openai` | Responses API via Sign in with ChatGPT | implemented (`/v1/models`, not live-tested) | offline-verified (stream contract) | `input_image` |
+| ChatGPT plan | `openai` | Responses API via Sign in with ChatGPT | no live request answered; a live sign-in on 2026-12-01 failed on a Free plan | offline-verified (stream contract), fake-server end to end in `ui-check.ps1` | `input_image` |
 | Google Antigravity | `antigravity` | Cloud Code Assist (Gemini-only) | implemented (`fetchAvailableModels`) | offline-verified (`thoughtSignature`) | `inlineData` |
 
 Claude models are BYOK in this build: the `anthropic` descriptor sends the
@@ -127,7 +131,8 @@ Code identity and without subscription OAuth. The subscription route, its
 adaptive-thinking replay and its cache behaviour belong to the full edition.
 Grok runs on xAI's primary **Responses API** (`/v1/responses`), preserving
 `reasoning.encrypted_content` across multi-turn agent loops, supporting `xhigh`
-effort on Grok 4.5–4.7, filtering image/video generators out of the chat picker,
+effort from Grok 4.6 on, filtering `imagine-*`, image, video and embed models
+out of the chat picker,
 enriching catalog metadata from `cli-chat-proxy.grok.com`, and routing with a
 stable `prompt_cache_key`.
 
@@ -147,6 +152,38 @@ function tools and falls back once to `additional_tools` input items if the
 route rejects them, and maps the `subscription_sharing_*` error vocabulary onto
 harness codes (usage limit → `QUOTA`, unavailable → retryable `SERVER`,
 unsupported capability → `MALFORMED_RESPONSE`).
+
+The cockpit's ChatGPT tile starts the same sign-in in the app ("Sign in with
+browser"): the host opens the loopback listener and hands the authorize URL to
+the page, which opens it in a new tab and polls until the redirect lands; the
+grant goes straight into the store. Because the redirect targets `127.0.0.1` on
+the host, the panel is offered only to a page loaded over a loopback address,
+and a start whose `Origin` names another host is refused (`remote`); from
+another device use `login openai` on the host. A returning in-app sign-in reuses
+the issued client id and host id but sends no `id_token_hint`, so OpenAI shows
+its account picker once more.
+
+A new registration exists as soon as the callback names its issued client id,
+before the code exchange. Both sign-in paths keep that id in
+`$DSH_HOME/unthrottle-openai-registrations.json` (client and host ids only, no
+tokens), so an attempt whose exchange fails reuses it instead of adding another
+app to the ChatGPT account, as OpenAI's guide asks after `invalid_grant`. A
+grant's own client id wins over the kept one. Ids are kept per account name
+(`--account` or the tile's account field; no name is the default entry). After removing the app in ChatGPT's settings,
+start over with `login openai --new-registration` (add `--account <name>` for a
+named account); the tile then reuses the new registration too.
+An `invalid_grant` on the exchange reaches the tile as "ChatGPT rejected the
+sign-in code"; OpenAI's answer carries no reason. Observed on a Free account
+(2026-12-01): a first registration passed the browser step, the callback
+listed `chatgpt.tokens.use.direct`, and the exchange still answered
+`400 invalid_grant` (as in
+[anomalyco/opencode#55211](https://github.com/anomalyco/opencode/issues/55211)).
+The retry with the kept registration stopped on OpenAI's own consent page
+instead: "a required permission is not available; you cannot continue with this
+workspace and plan", with an upgrade button. So on that account the plan was
+the cause; the tile names it as a possible one, since OpenAI documents plan
+ineligibility differently (a grant without the plan scope, or
+`403 subscription_sharing_user_not_eligible`).
 
 ## Install
 
@@ -173,12 +210,15 @@ The `bin` entry installs one dispatcher command, `dsh-unthrottle`
 (`bin/unthrottle.mjs`), which forwards to these scripts with the same arguments
 and exit code: `dsh-unthrottle <login|providers|smoke|status>` means
 `login.mjs login <provider>`, `providers.mjs`, `smoke.mjs` and
-`login.mjs status`; an unknown subcommand prints the usage and exits 2.
+`login.mjs status`. It forwards the other subcommands too (`accounts`, `switch`,
+`test`, `doctor`, `usage`, `migrate`, and `ack` in the full edition); an
+unknown subcommand prints the usage and exits 2.
 
 ```powershell
 node bin/login.mjs status                 # records, expiry, blocks, leftover 0.2–0.4 copies
 node bin/login.mjs login xai              # xAI RFC 8628 device-code login
 node bin/login.mjs login openai           # Sign in with ChatGPT (loopback + dynamic client)
+node bin/login.mjs login openai --new-registration  # forget a kept app registration first
 node bin/login.mjs login antigravity      # loopback OAuth + PKCE + CSRF state check
 node bin/login.mjs doctor                 # per provider: token state, refresh, live catalog
 node bin/login.mjs migrate                # move 0.2–0.4 copies into records (DSH closed)
@@ -198,13 +238,22 @@ TOS_VIOLATION` from Antigravity blocks the provider in its record until the next
 `login antigravity`.
 
 Antigravity sign-in needs an OAuth client pair, resolved in order:
-`DSH_ABO_ANTIGRAVITY_CLIENT_ID` / `DSH_ABO_ANTIGRAVITY_CLIENT_SECRET`,
+`UNTHROTTLE_ANTIGRAVITY_CLIENT_ID` / `UNTHROTTLE_ANTIGRAVITY_CLIENT_SECRET`
+(the 0.8 names `DSH_ABO_ANTIGRAVITY_CLIENT_ID` / `..._SECRET` still work),
 `clientId`/`clientSecret` in the stored grant, or `$DSH_HOME/unthrottle-client.json`
 (`{"antigravity": {"clientId": "…", "clientSecret": "…"}}`, never inside the
 repository). The plugin only reads this file and does not set its permissions;
 on Windows restrict it yourself, for example
 `icacls "$env:USERPROFILE\.dsh\unthrottle-client.json" /inheritance:r /grant:r "$($env:USERNAME):F"`. Set `DSH_ABO_OAUTH_TIMEOUT_MS` to change the
 5-minute callback timeout.
+
+For the Sign in with ChatGPT checks, `DSH_ABO_OPENAI_AUTH_BASE` and
+`DSH_ABO_OPENAI_API_BASE` replace the auth and API origins; only a plain
+`http://127.0.0.1:<port>` or `http://localhost:<port>` is accepted, anything
+else is ignored with one warning. This is the test hook for the fake server in
+`scripts/ui-check.ps1` (source repository), not a setting for normal use. The
+public build ignores both variables, and refreshes and API calls use them only
+with a grant that stand-in issued, never with one from auth.openai.com.
 
 Named accounts: `node bin/login.mjs login xai --account work` stores a
 second grant at `unthrottle/xai-work`; `node bin/login.mjs accounts`
@@ -226,7 +275,7 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
   name: dsh-unthrottle
   config:
     routes: hub                         # hub (default) | legacy direct routes
-    providers:                          # legacy-mode toggles, also policy hints
+    providers:                          # legacy-mode toggles; hub routes follow their descriptor's policy
       xai: { enabled: true }
       openai: { enabled: true }
       antigravity: { enabled: false }
@@ -242,23 +291,26 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
       enabled: true
     pools:               # failover pools under the "pool" route
       - id: auto
-        name: Auto (Claude, Grok, Kimi, GLM)
-        members: [anthropic/claude-opus-5-5, xai/grok-4.7, kimi-code/kimi-for-coding, zai-coding/glm-5.4]
+        name: Auto (Claude, Grok, Kimi, GLM, DeepSeek)
+        members: [anthropic/claude-opus-5-5, xai/grok-4.7, kimi-code/kimi-for-coding, zai-coding/glm-5.4, deepseek-account/deepseek-v4-pro]
       - id: fast
-        name: Fast (Claude Haiku, Grok, Kimi)
-        members: [anthropic/claude-haiku-5-5, xai/grok-4.7, kimi-code/kimi-for-coding]
+        name: Fast (Claude Haiku, Grok, Kimi, DeepSeek)
+        members: [anthropic/claude-haiku-5-5, xai/grok-4.7, kimi-code/kimi-for-coding, deepseek-account/deepseek-flash]
     presets:             # per-provider preset override; absent = policy default
       xai: true
       openai: true
       antigravity: false
     claudeThinkingDisplay: summarized  # summarized | omitted
     claudeCacheTtl: auto               # auto | 5m | 1h
+    planPrices: { anthropic: 0, xai: 0, openai: 0 }  # USD per month; 0 shows the list price without a ratio
+    roiExtraProviders: []  # further route ids counted on the ROI card
 ```
 
-A pool may set `routing` to `balanced` (default), `fastest`, `cheapest` or
-`quota`: once health, latency or forecast data exists, the listed policy orders
-the members; without data the configured order stays. `cheapest` has no cost
-signal wired yet. `cheapest-adequate` needs no signals: among the members that
+A pool may set `routing` to `balanced` (default), `fastest`, `cheapest`,
+`quota` or `cheapest-adequate`: once health, latency or forecast data exists,
+the listed policy orders the members; without data the configured order stays.
+`cheapest` has no cost signal wired yet. `cheapest-adequate` needs no signals:
+among the members that
 are not cooling and whose plan is below the kept-back limit it orders by the
 estimated list price of one call (20k input plus 2k output tokens at the
 `prices.js` rates), members without a list price after the priced ones in
@@ -266,7 +318,7 @@ configured order; a subscription member whose plan window has room counts as
 $0, since the plan is prepaid. `monthlyCapUsd: 20` sets a monthly budget for
 members billed to an API key: once the list-price value of their calls this
 month reaches it, they are tried only as the last resort, after every other
-member. The `providers.mjs`/agent status line shows the policy and
+member. The agent status line shows the policy and
 `cap $<spent> of $<cap>`. Calls on other adapters' routes are not counted
 toward the cap. A plain member uses the active account of its provider; a
 pinned member (`provider@slot/model`) always uses that account. Routes named in
@@ -278,8 +330,9 @@ moved behind it as an API last resort; an explicit list replaces the default.
 With `routes: hub` a descriptor registers when its key resolves (harness
 credential store first, then the environment), when a keyless loopback server
 answers, or when its policy-enabled preset has a grant record. `presets`
-overrides the preset policy default (`standard` on, `tos-risk` and `manual`
-off). A key-based plan whose descriptor policy is not `standard`, and a
+overrides the preset policy default (`standard` on; `consumer-oauth`, `tos-risk`
+and `manual` off, with `consumer-oauth` also waiting for the acknowledgement
+below). A key-based plan whose descriptor policy is not `standard`, and a
 descriptor marked `native` (the harness serves that id itself, e.g.
 `deepseek`), registers only when listed in `hub.optIn`. An id that another
 adapter already owns is never claimed.
@@ -416,13 +469,16 @@ to add a header).
 All 21 descriptors, with the key variable each one reads. The last column says
 whether the route answered a live request in the maintainer's checkout (state
 of 2026-11-29): three routes did (`xai`, `yeta`, `abliteratedllm`),
-the other 18 have no live check on record.
+the other 18 have no live check on record. The `openai` row adds later
+evidence: a live sign-in on 2026-12-01 reached OpenAI and failed on a Free
+account, and the fake server in `scripts/ui-check.ps1` now drives the same flow
+end to end.
 
 | Id | Provider | Protocol | Key variable | Notes | Live in this checkout |
 |---|---|---|---|---|---|
 | `anthropic` | Anthropic | `anthropic-messages` | `ANTHROPIC_API_KEY` | API key route; plan sign-in not in this edition | no |
 | `xai` | xAI | `openai-responses` | `XAI_API_KEY` | OAuth plan preset (SuperGrok / X Premium) | **yes** (subscription sign-in, `/v1/responses`) |
-| `openai` | OpenAI | `openai-responses` | `OPENAI_API_KEY` | OAuth plan preset (Sign in with ChatGPT, preview) | no, no live evidence |
+| `openai` | OpenAI | `openai-responses` | `OPENAI_API_KEY` | OAuth plan preset (Sign in with ChatGPT, preview) | no live request answered; the live sign-in (2026-12-01) failed on a Free plan; fake end to end in `ui-check.ps1` |
 | `antigravity` | Google Antigravity | `gemini` | none (OAuth only) | policy `tos-risk`, off by default | no |
 | `yeta` | Yeta | `openai-chat` | `YETA_API_KEY` | **uncensored**, text only, one model | **yes** (6 models listed, streamed a reply) |
 | `abliteratedllm` | AbliteratedLLM | `openai-chat` | `ABLITERATEDLLM_API_KEY` | **uncensored**, GLM 5.3 Flash/Cyber and Kimi K3.1 Pro | **partly**: key, route and catalog work; inference answered HTTP 503 at check time (provider outage) |
@@ -494,22 +550,25 @@ result filling a gap in the history. `gemini` sends `contents` with `parts`
 (`inlineData` for images, `functionCall` / `functionResponse` matched by
 function name), maps thought parts to reasoning blocks and synthesises stable
 call ids. All four translate text, reasoning, tool arguments, usage and finish
-reasons onto harness stream chunks. A 400 that names a lower `max_tokens`
-ceiling gets one retry with that ceiling. These are the BYOK request shapes; a
-preset with `transport: subscription` hands the call to the verified module
-instead, which adds the vendor's OAuth context.
+reasons onto harness stream chunks. `anthropic-messages` retries once with a
+lower `max_tokens` ceiling when a 400 names one. A later system message on a
+route that does not declare `systemPromptUpdate: 'in-history'` waits for the
+next user turn and travels there as `<system-reminder>` text, so the leading
+prompt and its cache stay stable; the subscription transports use the same
+fallback. These are the BYOK request shapes; a preset with
+`transport: subscription` hands the call to the verified module instead, which
+adds the vendor's OAuth context.
 
 Registration: with `routes: hub` (the default) `index.js` reads the registry at
-startup and registers one hub route per available descriptor — a BYOK route
-when the environment key is set, otherwise a policy-enabled preset with a
-stored grant. The preset keeps the provider id (`anthropic`, `xai`, `openai`,
-`antigravity`), so the model picker and existing sessions are unchanged. A
-grant written later by the CLI registers its route without a restart.
-`hub.providers` restricts the hub to an allowlist and `hub.presets: false`
-disables every preset. `routes: legacy` restores the direct subscription
-routes and leaves the hub with BYOK only. The key is read on every call, so
-rotating it needs no restart; adding a key for a descriptor that had none needs
-one.
+startup and registers one hub route per available descriptor: a BYOK route when
+its key resolves (the harness credential store first, then the environment),
+otherwise a policy-enabled preset with a stored grant. The preset keeps the
+provider id (`anthropic`, `xai`, `openai`, `antigravity`), so the model picker
+and existing sessions are unchanged. A grant or key written or removed later by
+the CLI updates its route without a restart. `hub.providers` restricts the hub
+to an allowlist and `hub.presets: false` disables every preset. `routes: legacy`
+restores the direct subscription routes and leaves the hub with BYOK only. The
+key is resolved on every call, so rotating it needs no restart either.
 
 The model picker shows a live badge on the routes and pools it lists. A
 subscription route reports its fullest plan window (`5h 82 %`, warning tone from
@@ -527,8 +586,8 @@ A descriptor may carry an OAuth preset next to its BYOK auth:
 preset:
   type: oauth
   provider: xai             # GrantStore record id (unthrottle/<provider>)
-  policy: standard          # standard | tos-risk | manual
-  transport: subscription   # hub (generic protocol) | subscription (verified module)
+  policy: standard          # standard | consumer-oauth | tos-risk | manual
+  transport: subscription   # hub (generic protocol, the default) | subscription (verified module)
 ```
 
 `transport: subscription` is what makes H4 a migration rather than a rewrite:
@@ -540,11 +599,14 @@ BYOK key exists for it. The default transport, `hub`, uses the generic protocol
 modules and is the right choice for an OAuth endpoint that follows its
 documented wire format.
 
-Activation follows the policy class: `standard` presets register by default,
-`tos-risk` (account-level block risk, for example Antigravity) and `manual`
-never do. `presets.<id>: false` turns one off, `presets.<id>: true` forces one
-on, and `hub.presets: false` turns every preset off. Credentials are resolved
-BYOK-first: an environment key wins; otherwise the adapter reads the grant's
+Activation follows the policy class: `standard` presets register by default;
+`consumer-oauth` (the Claude plan route) additionally needs the row's
+acknowledgement, and `tos-risk` (account-level block risk, for example
+Antigravity) and `manual` never register by default. `presets.<id>: false`
+turns one off, `presets.<id>: true` forces a preset on except `consumer-oauth`,
+which only the acknowledgement enables, and `hub.presets: false` turns every
+preset off. Credentials are resolved BYOK-first: a resolved key wins (the
+store first, then the environment); otherwise the adapter reads the grant's
 access token. Missing grants and refresh failures become `AUTH` errors that
 name `node bin/login.mjs login <provider>`; a 401 retries once with a forced
 refresh, and a block reason from the vendor is recorded through the store.
@@ -565,48 +627,63 @@ is needed.
 ## Architecture
 
 ```
-index.js                      Config schema, record backend over ctx.credentials, migration, hub/legacy route registration
-lib/adapter.js                LlmAdapter factory, retryPolicy, imageRequestTarget, 401 retry, TOS block, cache TTL, rate-limit warning
+index.js                      Config schema, record backend over ctx.credentials, migration, hub/legacy route registration, selfcheck
+lib/adapter.js                LlmAdapter factory, retryPolicy, per-route image limits and hydration, 401 retry, TOS block, cache TTL, rate-limit warning
+lib/accounts.js               account index: slots, labels, active account, under the credential store's file lock
+lib/body.js                   capped reads of untrusted response bodies
 lib/credentials.js            GrantStore over records: refresh under the record lock, backoff, block, legacy migration
 lib/record-file.js            CLI record backend: .credentials.yaml under the harness writer lock
 lib/vendor/dsh-atomic-write.js  verbatim @deepseek-ai/dsh-atomic-write 0.2.2-rc.5 (MIT): lock + atomic replace
 lib/catalog.js                context windows, output ceilings, reasoning defaults, systemPromptUpdate
+lib/compliance.js             consumer-plan acknowledgement gate (compliance.acknowledged)
+lib/edition.js                build-time edition, narrowed by the row but never widened
 lib/errors.js                 typed error taxonomy, secret sanitization, request-id & Retry-After parsing
+lib/effort.js                 maps a requested reasoning effort onto the nearest one a route accepts
 lib/http.js                   bounded fetch timeouts distinguishing TimeoutError from AbortError
 lib/sse.js                    SSE framing with per-chunk idle timeout and abort handling
 lib/tools.js                  MCP/tool name sanitization (<=64 chars) + JSON Schema hygiene + reverse map
 lib/unicode.js                lone-surrogate removal for outgoing text
 lib/oauth.js                  PKCE, random CSRF state, loopback server, form/JSON exchange, device flow
 lib/openai-auth.js            Sign in with ChatGPT: host id, dynamic client, loopback callback, JWKS-verified ID token
+lib/openai-endpoints.js       auth and API origins, with the loopback-only override for the UI check
+lib/openai-registration.js    kept issued client ids per account slot (client and host ids only)
+lib/system-reminder.js        <system-reminder> frame for mid-conversation system text
 lib/provider-auth.js          standalone Claude PKCE and xAI device-code CLI sign-in flows
 lib/antigravity-auth.js       Antigravity loopback consent with CSRF verification & client resolution
 lib/responses.js              shared Responses API translation (items, streaming blocks, usage, replay state)
 lib/probe.js                  harness-shaped Claude request probe (plan vs third-party classification)
-lib/usage.js                  Claude plan windows from anthropic-ratelimit-unified-* headers
-lib/alerts.js                 optional ntfy/webhook alerts when a route locks, rate limited, ids only
+lib/latency.js                time to first token p50/p95 over the last 100 calls per provider
+lib/repair.js                 mid-stream repair on agent/request-error: one grant renewal or pool walk
+lib/usage.js                  plan windows from the rate-limit headers, burn forecast
+lib/alerts.js                 optional ntfy/webhook alerts on quota, overage, block, auth and a spent pool
 lib/hub/yaml.js               dependency-free YAML subset reader for provider descriptors
 lib/hub/descriptor.js         strict descriptor schema, defaults and validation
 lib/hub/registry.js           providers.d loader with per-file error reporting
-lib/hub/policy.js             preset policy classes: risk, default activation, explicit override
+lib/hub/policy.js             preset policy classes: risk, default activation, explicit override, acknowledgement
 lib/hub/adapter.js            hub adapter: route selection, BYOK/OAuth credentials, subscription transport, catalog, model metadata, error translation
+lib/hub/keys.js               key source: harness credential store first, then the environment
+lib/hub/pool.js               pool route: member parsing, failover rules, cooldowns, metadata merge
+lib/hub/pool-status.js        unthrottle-pool.json: serving member, calls, the last 20 failovers
+lib/hub/breaker.js            windowed failure health per route
+lib/hub/protocols/index.js    protocol registry (listModels + stream per family)
 lib/hub/protocols/common.js   shared auth headers, HTTP errors and catalog parsing
 lib/hub/protocols/openai-chat.js      OpenAI-compatible chat completions (request, SSE, catalog)
 lib/hub/protocols/openai-responses.js Responses API for BYOK (stateless request, shared translation)
 lib/hub/protocols/anthropic-messages.js Messages API for BYOK (tool_result ordering, thinking, cache usage)
 lib/hub/protocols/gemini.js   Gemini contents/parts, function calls by name, thought parts, catalog limits
 providers.d/                  BYOK, coding-plan, local and OAuth-only descriptors (21)
-lib/hub/keys.js               key source: harness credential store first, then the environment
-lib/hub/pool.js               pool route: member parsing, failover rules, cooldowns, metadata merge
 lib/providers/anthropic.js    Messages API (OAuth identity, adaptive thinking, prefix-bound replay, in-history system, cache TTL)
 lib/providers/xai.js          Responses API (/v1/responses, encrypted_content replay, cli-chat-proxy enrich)
 lib/providers/openai.js       Responses API via ChatGPT plan (preview contract, subscription_sharing_* mapping)
 lib/providers/antigravity.js  Cloud Code Assist (Gemini-only, thoughtSignature replay, parallel tool merge, TOS block flag)
-bin/                          status, sign-in, live catalog test, doctor, migrate, smoke probes, provider registry
+lib/cockpit/                  status snapshot, ROI ledger and prices, turn ledger, sign-in route, provider actions, client reports, Web UI (lib/cockpit/ui, built into client.js)
+bin/                          status, accounts, sign-in, live catalog test, doctor, migrate, smoke probes, provider registry, pool status
+scripts/                      build-client, build-public, ui-check (throwaway DSH home), fake-llm and fake-openai-auth servers, typecheck, coverage
 ```
 
 ## DSH 0.2.3
 
-DSH 0.2.3 moves the tool registries and raises the Node floor to
+DSH 0.2.3 moves the tool registries and raises its own Node floor to
 `^24.22.3 || >=26.13.1`. Check the plugin against that build without touching
 the installed app or the real profile:
 
@@ -616,9 +693,14 @@ pwsh -NoProfile -File scripts/ui-check.ps1 `
   -Node <path to node.exe>
 ```
 
-The script boots a throwaway `DSH_HOME`, refuses the real one, reads the target
-package's `engines.node` and refuses to boot on an older Node. Tool registration
-is honest too: `unthrottle_status` needs the host's `tools.register`, and a host
+The script boots a throwaway `DSH_HOME` of its own for such a build, refuses the
+real one, reads the target package's `engines.node` and refuses to boot on an
+older Node. The ui-check run on 2026-12-01 against `0.2.3-alpha.3` with Node
+24.23.0 was green: the plugin loads, the pool fails over, the quota notice and
+the ROI card show, `unthrottle_status` reaches the model and the page reports no
+errors. The same script on the installed rc.5 gave the same result. The run
+covers the CLI web host, not the alpha.3 Electron app. Tool registration is
+honest too: `unthrottle_status` needs the host's `tools.register`, and a host
 that exposes no such hook no longer looks healthy. The cockpit action result
 carries `selfcheck.host.problems: ["tool-not-registered"]` and the log one
 `tool-not-registered` WARN, so the page and the CLI can say the tool is missing.
@@ -630,15 +712,19 @@ npm test
 ```
 
 Offline suites cover SSE framing, idle/fetch timeouts, secret redaction, tool
-name/schema sanitization, all three provider protocols, prefix-bound thinking
-replay, mid-conversation system messages, cache TTL, surrogate removal, the
+name/schema sanitization, all four provider protocols, prefix-bound thinking
+replay, mid-conversation system messages (including the `<system-reminder>`
+fallback), per-route image limits, cache TTL, surrogate removal, the
 record backend under the harness lock (including a second process), grant
 refresh races, legacy migration and the exact harness `LlmError`/`retryPolicy`
 contracts. The ChatGPT-plan suite covers the authorize request, the host id, a
 real RS256 ID-token check against a generated JWKS, the code exchange with the
 issued client id and resource, the preview request body, the `subscription_sharing_*`
 mapping, the `additional_tools` fallback and the refresh that keeps the id token.
-The hub suite covers the YAML subset reader, descriptor and registry validation,
+The endpoint tests cover the loopback-only override (a remote value is ignored,
+unset means the real origins), and the fake auth/API server is exercised through
+the real validator and in the ui-check. The hub suite covers the YAML subset
+reader, descriptor and registry validation,
 the four protocol modules (request shaping, tool-result ordering, images, SSE
 translation, usage, finish reasons and catalog fallbacks), the hub adapter
 (route selection, BYOK/OAuth credential resolution, the subscription-transport
@@ -662,11 +748,17 @@ tests and they skip without it.
   five-hour limit is shared across every app that uses the plan. Limits are set
   per app in ChatGPT settings → Usage. Nothing is stored server-side, so a
   context that does not fit the model's window fails rather than truncating.
-- **The OpenAI routes have no live evidence.** Neither the `openai` API-key
-  descriptor nor the ChatGPT-plan preset has answered a live request here; the
-  plan route is checked offline against OpenAI's documented preview contract
-  (authorize request, ID-token check, request body, error mapping), and the
-  `/v1/models` catalog call is not live-tested.
+- **No live OpenAI request has been answered yet.** A live sign-in on
+  2026-12-01 reached OpenAI and failed on a Free account: the callback listed
+  `chatgpt.tokens.use.direct`, the code exchange answered `400 invalid_grant`,
+  and the retry with the kept registration stopped on OpenAI's consent page.
+  The `openai` API-key descriptor and the plan route are checked offline against
+  the documented preview contract (authorize request, ID-token check, request
+  body, error mapping), and a fake auth/API server (`scripts/fake-openai-auth.mjs`)
+  now drives the in-app sign-in end to end in `scripts/ui-check.ps1`: a fake
+  sign-in reaches a live `openai` route, and the invalid-grant mode reaches the
+  tile as the code-rejected text. The `/v1/models` catalog call is not
+  live-tested, and a live sign-in with a paid plan plus one real turn is open.
 - **`abliteratedllm` currently answers 503.** At the last check (2026-11-29)
   the key authenticated and the catalog listed 17 models, but inference
   returned HTTP 503 `safety_unavailable` on every model tried, including the
@@ -682,6 +774,21 @@ tests and they skip without it.
   tools they list, so they stay off until you opt in with `hub.optIn`.
 - Local routes (`ollama`, `lmstudio`) register only while their server answers
   on loopback.
+- **Images are held to each route's documented limits.** The attachment service
+  downscales to 1568 px and 5 MB per image, 2576 px on Claude 4.7+/5.x. An
+  image that carries its own bytes is replaced only when the route documents a
+  per-image ceiling (Claude 10 MB base64, Mistral 10 MB, xAI 25 MiB; a route
+  that documents none is bounded by its request budget alone). Per request the
+  documented ceilings apply: Anthropic 8000 px and 128 MB of base64 (100
+  images, 600 above a 200k-token window, 3000 px above 20 images), Google and
+  Antigravity 20 MB and 3600 images, Groq 3 images and 20 MB, Mistral 8 images
+  and 10000 px, Fireworks 120 images and 10 MB, OpenAI 1500 images and 512 MB.
+  1 MB of every request budget is kept for the prompt text, images a route
+  serializes as text (such as the screenshots in a tool message on a chat wire)
+  count towards neither the image count nor the byte budget, and every pool
+  member hydrates the request with its own limits. An image over a limit
+  becomes a short text placeholder instead of a rejected request
+  (`lib/adapter.js` `IMAGE_POLICIES`).
 
 ## Troubleshooting
 
@@ -692,16 +799,18 @@ tests and they skip without it.
 | HTTP 429 or a spent plan window | Rate limit or plan window used up | A `pool` route moves to the next member and cools the failed one (the provider's `Retry-After`, else 60 s for a rate limit and 15 min for exhausted quota). Wait for the reset or add a member to the pool |
 | HTTP 503 or other 5xx | Provider outage or overload (`abliteratedllm` is the known case) | Nothing to fix locally. A `pool` route treats it as a server error and tries the next member (30 s cooldown for transient errors); a direct route fails the call. Retry later, or switch route |
 | Antigravity `403 TOS_VIOLATION` | Google blocked third-party use of the account | The provider is blocked in its record until the next `login antigravity`; see [Limits](#limits) before signing in again |
-| `dsh-unthrottle doctor` warns that `.credentials.yaml` is readable by Everyone or Users (Windows) | The credential file inherited a broad ACL; the plugin does not set an ACL itself | Run the `fix:` line `doctor` prints, for example `icacls "%USERPROFILE%\.dsh\.credentials.yaml" /inheritance:r /grant:r "%USERNAME%:F"` |
+| `dsh-unthrottle doctor` warns that `.credentials.yaml` is readable by Everyone, Users or Authenticated Users (Windows) | The credential file inherited a broad ACL; the plugin does not set an ACL itself | Run the `fix:` line `doctor` prints, for example `icacls "%USERPROFILE%\.dsh\.credentials.yaml" /inheritance:r /grant:r "%USERNAME%:F"` |
 | Routes missing after install | DSH loads the plugin at start | Restart DSH; for a CLI-only change use **Recheck** in the cockpit |
 
 ## Cockpit
 
 The bundle's page in the Plugins view carries a cockpit: one card per provider
-(five states — live, signed in, sign in, blocked, key), the pool chain with each
-member's pause, the last switches, and the plan windows of the subscription
-routes. Two buttons repair without a restart: **Recheck** re-reads routes, keys
-and local endpoints, **Clear pauses** drops the in-memory cooldowns.
+with its state (live, signed in, key, reachable, needs approval, acknowledgement
+needed, sign in, no key, blocked, unreachable), the pool chain with each
+member's pause and the recent failovers, and the plan windows of the
+subscription routes. Two buttons repair without a restart: **Recheck** re-reads
+routes, keys and local endpoints, **Clear pauses** drops the in-memory
+cooldowns.
 
 Everything the page and the tiles show comes from six owner-only host routes,
 all registered through `ctx.connection.fetch.register` — the route kind DSH
@@ -728,8 +837,8 @@ below its row (Escape or × closes it and gives focus back to the tile):
 - **Opt-in routes** (coding plans with a ToS note, routes DSH ships itself): a
   switch that writes `hub.optIn` through DSH's profile editor; the plugin reloads.
 - **Subscriptions without a grant:** the exact sign-in command with a copy button.
-- **Every provider:** *Test connection* reloads the live catalog and lists the first
-  models, or shows why it failed.
+- **Every provider:** *Test connection* reloads the live catalog and lists the
+  first 12 models, or shows why it failed.
 
 All of this goes through `POST /api/unthrottle/provider`, an owner-only route. A
 key never comes back in an answer, a log line or the status snapshot; upstream
