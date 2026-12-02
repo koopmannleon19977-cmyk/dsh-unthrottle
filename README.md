@@ -15,7 +15,7 @@ without a second subscription client per account.
 
 ![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
 
-Status: `1.4.0`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.4.1`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -251,7 +251,7 @@ For the Sign in with ChatGPT checks, `DSH_ABO_OPENAI_AUTH_BASE` and
 `DSH_ABO_OPENAI_API_BASE` replace the auth and API origins; only a plain
 `http://127.0.0.1:<port>` or `http://localhost:<port>` is accepted, anything
 else is ignored with one warning. This is the test hook for the fake server in
-`scripts/ui-check.ps1` (source repository), not a setting for normal use. The
+`scripts/ui-check.ps1` (maintainer's checkout), not a setting for normal use. The
 public build ignores both variables, and refreshes and API calls use them only
 with a grant that stand-in issued, never with one from auth.openai.com.
 
@@ -679,7 +679,12 @@ lib/providers/antigravity.js  Cloud Code Assist (Gemini-only, thoughtSignature r
 lib/cockpit/                  status snapshot, ROI ledger and prices, turn ledger, sign-in route, provider actions, client reports, Web UI (lib/cockpit/ui, built into client.js)
 bin/                          status, accounts, sign-in, live catalog test, doctor, migrate, smoke probes, provider registry, pool status
 scripts/                      build-client, build-public, ui-check (throwaway DSH home), fake-llm and fake-openai-auth servers, typecheck, coverage
+test/                         node:test suites
 ```
+
+`scripts/` and `test/` live in the maintainer's checkout only: neither the npm
+package nor the public repository ships them, so the ui-check and test commands
+below run there and not from an installed package.
 
 ## DSH 0.2.3
 
