@@ -10,7 +10,7 @@ model routes, paid for by the plan you already have, without an API key and
 without a second subscription client per account. API keys, coding plans and
 local servers are added through provider descriptors.
 
-![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
+![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
 Status: `1.5.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
