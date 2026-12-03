@@ -167,6 +167,21 @@ window.__ModuleLoader__.load({
       quotaPoolTip: 'Gerade ist kein Mitglied frei; der Pool versucht es nach der Pause wieder.',
       quotaNearly: 'fast voll:',
       forecastFull: 'voll in ~{n} min',
+      rateLine: '1 % ≈ {n} Listenpreis',
+      turnPlanShare: 'Plan ≈ {n}',
+      breakLast: 'Letzter Cache-Bruch',
+      breakSystem: 'Systemblock {n} geändert',
+      breakMessage: 'Verlauf ab Nachricht {n} umgeschrieben',
+      break_tools: 'Tool-Schemas geändert',
+      break_expired: 'Cache nach Pause abgelaufen',
+      break_evicted: 'vom Anbieter verworfen, nichts geändert',
+      breakCost: '≈ {n}k Tokens neu geschrieben',
+      breakHint: 'Unthrottle vergleicht jede Claude-Anfrage Abschnitt für Abschnitt mit der vorigen desselben Gesprächs und nennt den ersten, der sich geändert hat.',
+      turnPlanShareHint: 'Anteil am Plan-Fenster, den die Aufrufe dieser Runde verbraucht haben, geschätzt aus dem gelernten Kurs.',
+      callsLeft: '≈ {n} Aufrufe übrig',
+      rateLearning: 'Kurs wird gelernt ({n} % beobachtet)',
+      rateLearningHint: 'Unthrottle lernt aus aufeinanderfolgenden Plan-Ständen und dem Listenpreis der Aufrufe dazwischen, was 1 % dieses Fensters wert ist. Ab 3 % beobachteter Nutzung erscheint der Kurs.',
+      rateHint: 'Gelernt aus {n} Intervallen; nimmt an, dass der Plan Aufrufe nach Listenpreis gewichtet.',
       roiTitle: 'Wert zum API-Listenpreis',
       roiPrices: 'Preise Stand',
       roiCalls: 'Aufrufe',
@@ -325,6 +340,21 @@ window.__ModuleLoader__.load({
       quotaPoolTip: 'No member is free right now; the pool tries again after the pause.',
       quotaNearly: 'nearly full:',
       forecastFull: 'full in ~{n} min',
+      rateLine: '1 % ≈ {n} list price',
+      turnPlanShare: 'plan ≈ {n}',
+      breakLast: 'Last cache break',
+      breakSystem: 'system block {n} changed',
+      breakMessage: 'history rewritten from message {n}',
+      break_tools: 'tool schemas changed',
+      break_expired: 'cache expired after a pause',
+      break_evicted: 'dropped by the provider, nothing changed',
+      breakCost: '≈ {n}k tokens rewritten',
+      breakHint: 'Unthrottle compares every Claude request segment by segment with the previous one of the same conversation and names the first one that changed.',
+      turnPlanShareHint: 'Share of the plan window the calls of this turn used, estimated from the learned rate.',
+      callsLeft: '≈ {n} calls left',
+      rateLearning: 'Rate being learned ({n} % observed)',
+      rateLearningHint: 'Unthrottle learns what 1 % of this window is worth from consecutive plan readings and the list price of the calls in between. The rate shows once 3 % of use has been observed.',
+      rateHint: 'Learned from {n} intervals; assumes the plan weighs calls by list price.',
       roiTitle: 'Value at API list prices',
       roiPrices: 'prices as of',
       roiCalls: 'calls',
@@ -617,7 +647,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.4.1'
+    const VERSION = '1.5.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -1282,6 +1312,22 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    /**
+     * What one percent of a window is worth, once learned, and how many calls of
+     * the recent size are left in it.
+     * @param {any} rate
+     * @param {(key: string) => string} t
+     */
+    function rateLine(rate, t) {
+      if (!rate) return null
+      if (rate.learning || !(rate.usdPerPercent > 0)) {
+        return h('span', { className: 'ut-meta', title: t('rateLearningHint') }, fill(t('rateLearning'), Math.round((rate.observed || 0) * 100)))
+      }
+      const parts = [fill(t('rateLine'), `$${rate.usdPerPercent.toFixed(2)}`)]
+      if (Number.isInteger(rate.callsLeft)) parts.push(fill(t('callsLeft'), rate.callsLeft))
+      return h('span', { className: 'ut-meta', title: fill(t('rateHint'), rate.intervals) }, parts.join(' · '))
+    }
+
     function QuotaCard({ entry, t }) {
       const windows = entry.windows || []
       // Counted from now, not from the reading: an old reading must not keep
@@ -1299,14 +1345,15 @@ window.__ModuleLoader__.load({
         ...windows.map(window => h('div', { className: 'ut-window', key: window.window },
           h('span', { className: 'ut-meta' }, `${window.window} · ${Math.round(window.utilization * 100)} %`),
           h('div', { className: 'ut-bar', 'data-warn': window.utilization >= 0.9 ? '1' : '0' },
-            h('span', { style: { width: `${Math.min(100, Math.max(0, window.utilization * 100))}%` } })))),
+            h('span', { style: { width: `${Math.min(100, Math.max(0, window.utilization * 100))}%` } })),
+          rateLine((entry.rates || []).find(rate => rate.window === window.window), t))),
         entry.resetAt ? h('span', { className: 'ut-meta' }, `${t('resetAt')} ${new Date(entry.resetAt).toLocaleString()}`) : null,
         entry.billingResetAt ? h('span', { className: 'ut-meta' }, `${t('billingAt')} ${new Date(entry.billingResetAt).toLocaleString()}`) : null)
     }
 
     // lib/cockpit/ui/roi-card.js
     /** What this month's use would have cost at API list prices, per provider. */
-    function RoiCard({ roi, latency, t }) {
+    function RoiCard({ roi, latency, cacheBreaks, t }) {
       const rows = (roi && roi.providers) || []
       if (!rows.length) return null
       const usd = (value) => `$${value.toFixed(2)}`
@@ -1332,6 +1379,17 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'ut-row', key: `${row.provider}-cache` },
           h('span', { className: m < 70 ? 'ut-warn' : 'ut-sub' }, text))
       }
+      // The newest prompt-cache break of the provider: where it broke and what it cost.
+      const breakLine = (provider) => {
+        const event = (cacheBreaks || []).find(entry => entry.account === provider || String(entry.account).startsWith(`${provider}@`))
+        if (!event) return null
+        const where = event.kind === 'system'
+          ? `${fill(t('breakSystem'), (event.index ?? 0) + 1)}${event.section ? ` · ${event.section}` : ''}`
+          : event.kind === 'message' ? fill(t('breakMessage'), (event.index ?? 0) + 1) : t(`break_${event.kind}`)
+        const when = new Date(event.at).toLocaleTimeString()
+        return h('div', { className: 'ut-row', key: `${provider}-break`, title: t('breakHint') },
+          h('span', { className: 'ut-sub' }, `${t('breakLast')} ${when}: ${where} · ${fill(t('breakCost'), Math.round(event.rewrittenTokens / 1000))}`))
+      }
       return h('div', { className: 'ut-section ut-roi' },
         h('div', { className: 'ut-row' },
           h('span', { className: 'ut-title' }, `${t('roiTitle')} · ${roi.month}`),
@@ -1345,6 +1403,7 @@ window.__ModuleLoader__.load({
             : null,
           row.unpriced > 0 && row.calls > row.unpriced ? h('span', { className: 'ut-sub' }, `${row.unpriced} ${t('roiUnpricedCalls')}`) : null,
           cacheLine(row),
+          breakLine(row.provider),
           latencyLine(row.provider))))
     }
 
@@ -1420,7 +1479,7 @@ window.__ModuleLoader__.load({
         (status.quota || []).length
           ? h('div', { className: 'ut-root' }, ...status.quota.map(entry => h(QuotaCard, { key: entry.provider, entry, t })))
           : h('div', { className: 'ut-section' }, h('span', { className: 'ut-none' }, t('noQuota'))),
-        h(RoiCard, { roi: status.roi, latency: status.latency, t }))
+        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, t }))
     }
 
     // lib/cockpit/ui/serving.js
@@ -1595,6 +1654,25 @@ window.__ModuleLoader__.load({
       return pick.at(-1)
     }
 
+    /**
+     * The plan share of every call inside this turn's time window, summed per
+     * window, as the largest one: { window, share } or undefined.
+     */
+    function turnShare(records, start, end) {
+      const from = (start ?? 0) - 2000
+      const to = (end ?? Date.now()) + 2000
+      const sums = new Map()
+      for (const record of records) {
+        if (!(record.endedAt >= from && record.startedAt <= to)) continue
+        const share = record.planShare
+        if (!share || typeof share.window !== 'string' || !(share.share > 0)) continue
+        sums.set(share.window, (sums.get(share.window) || 0) + share.share)
+      }
+      let best
+      for (const [window, share] of sums) if (!best || share > best.share) best = { window, share }
+      return best
+    }
+
     /** conversation.chat.turnTail: which pool member answered, and what was skipped. */
     function TurnTag(props) {
       const t = props.t || (key => key)
@@ -1604,6 +1682,7 @@ window.__ModuleLoader__.load({
       const start = timeOf(turn.start)
       const end = timeOf(turn.end)
       const [record, setRecord] = useState(undefined)
+      const [share, setShare] = useState(undefined)
       useEffect(() => {
         if (!sessionId || end === undefined) return undefined
         let alive = true
@@ -1612,24 +1691,33 @@ window.__ModuleLoader__.load({
         // The host writes the record when the stream closes, which can land just
         // after DSH ends the turn: look once more a moment later.
         let retry
+        // The plan share sums every call of this turn in the session's records.
+        const sum = (notBefore) => loadTurns(sessionId, notBefore).then(records => { if (alive) setShare(turnShare(records, start, end)) })
         void find(end).then(found => {
           if (!alive) return
+          void sum(end)
           if (found) return setRecord(found)
           // Only a turn that just ended can still be waiting for its record; one
           // shared threshold lets a single refetch serve every tag of the session.
           if (Date.now() - end > 10_000) return
-          retry = setTimeout(() => { void find(end + 1500).then(again => { if (alive && again) setRecord(again) }) }, 1500)
+          retry = setTimeout(() => { void find(end + 1500).then(again => { if (alive && again) setRecord(again); if (alive) void sum(end + 1500) }) }, 1500)
         })
         return () => { alive = false; if (retry) clearTimeout(retry) }
       }, [sessionId, start, end])
       if (!record) return null
       const failovers = Array.isArray(record.failovers) ? record.failovers : []
-      if (record.provider !== 'pool' && !failovers.length) return null
+      // Below a tenth of a percent the share is noise next to the plan's rounding.
+      const shown = share && share.share >= 0.001 ? share : undefined
+      const shareTag = shown
+        ? h(Tag, { tone: 'idle', title: t('turnPlanShareHint') }, fill(t('turnPlanShare'), `${(shown.share * 100).toFixed(1)} % ${shown.window}`))
+        : null
+      if (record.provider !== 'pool' && !failovers.length) return shareTag ? h('div', { className: 'ut-turn' }, shareTag) : null
       const served = record.servedBy || ''
       const skipped = failovers.map(entry => `${entry.from}${entry.code ? ` (${entry.code})` : ''}`).join(', ')
       return h('div', { className: 'ut-turn', title: skipped ? `${t('turnSkipped')} ${skipped}` : undefined },
         h(Tag, { tone: record.ok ? 'ok' : 'bad' }, served ? `${t('turnVia')} ${served}` : t('turnFailed')),
-        failovers.length ? h(Tag, { tone: 'warn' }, `${t('turnFallback')} ${failovers.length}×`) : null)
+        failovers.length ? h(Tag, { tone: 'warn' }, `${t('turnFallback')} ${failovers.length}×`) : null,
+        shareTag)
     }
 
     // lib/cockpit/ui/page-head.js

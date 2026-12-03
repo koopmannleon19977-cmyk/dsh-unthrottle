@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createAboAdapterClass, PROVIDERS, enabledProviders, rateLimitWarning, routeSelection } from './lib/adapter.js'
+import { createAboAdapterClass, PROVIDERS, enabledProviders, rateLimitWarning, resolveCacheTtl, routeSelection } from './lib/adapter.js'
 import { buildStatus } from './lib/cockpit/status.js'
 import { cockpitRoutes, ownsRoutes } from './lib/cockpit/host.js'
 import { createUsageTracker, statusInput } from './lib/cockpit/live.js'
@@ -13,6 +13,9 @@ import { statusTool } from './lib/cockpit/tool.js'
 import { createClientReports } from './lib/cockpit/reports.js'
 import { createTurnLedger, turnsRoute } from './lib/cockpit/turns.js'
 import { createRoiLedger, roiPath } from './lib/cockpit/roi.js'
+import { listPrice } from './lib/cockpit/prices.js'
+import { callsLeftOf, createPlanRateLearner, planRatePath } from './lib/plan-rate.js'
+import { conversationKey, createCacheBreakBook } from './lib/cache-breaks.js'
 import { SIGNIN_PROVIDERS, createSignIn, signInRoute } from './lib/cockpit/signin.js'
 import { BUILD_EDITION, resolveEdition, subscriptionProviders } from './lib/edition.js'
 import { acknowledgementMissing, patchLine } from './lib/compliance.js'
@@ -23,7 +26,7 @@ import { createHubAdapterClass, hubProviderRoutes, probeLocal } from './lib/hub/
 import { presetNeedsAcknowledgement } from './lib/hub/policy.js'
 import { createLatencyBook } from './lib/latency.js'
 import { createKeySource } from './lib/hub/keys.js'
-import { DEFAULT_POOLS, POOL_PROVIDER, RoutingLedger, normalizePools } from './lib/hub/pool.js'
+import { DEFAULT_POOLS, POOL_PROVIDER, RoutingLedger, memberAccount, normalizePools, parseMember } from './lib/hub/pool.js'
 import { createRepair } from './lib/repair.js'
 import { createHealth } from './lib/hub/breaker.js'
 import { createPoolStatus } from './lib/hub/pool-status.js'
@@ -97,8 +100,10 @@ export const Config = z.object({
     .description('Per-provider preset overrides; the policy default applies when a value is absent.'),
   pool: z.object({
     enabled: z.boolean().default(true)
-      .description('Register the "pool" route: one model per pool, failing over to the next member when one is rate limited, out of quota or down.')
-  }).default({ enabled: true }),
+      .description('Register the "pool" route: one model per pool, failing over to the next member when one is rate limited, out of quota or down.'),
+    continuation: z.boolean().default(true)
+      .description('When a member fails after its answer started, keep what was shown: complete tool calls end the step, otherwise the next member continues the text from where it stopped.')
+  }).default({ enabled: true, continuation: true }),
   pools: z.array(z.object({
     id: z.string().description('Model id under the pool route, for example "auto".'),
     name: z.string().default('').description('Display name in the model picker.'),
@@ -251,7 +256,7 @@ export function credentialRecords(credentials) {
  * @property {'hub'|'legacy'} [routes]
  * @property {{ enabled?: boolean, providers?: string[], presets?: boolean, optIn?: string[], dirs?: string[], localProbe?: boolean, prepaid?: string[] }} [hub]
  * @property {Record<string, boolean>} [presets]
- * @property {{ enabled?: boolean }} [pool]
+ * @property {{ enabled?: boolean, continuation?: boolean }} [pool]
  * @property {Array<{ id: string, name?: string, members: string[], routing?: string, monthlyCapUsd?: number }>} [pools]
  * @property {'summarized'|'omitted'} [claudeThinkingDisplay]
  * @property {'auto'|'5m'|'1h'} [claudeCacheTtl]
@@ -291,6 +296,30 @@ export async function apply(ctx, config = {}) {
     log: (message) => ctx.logger?.warn?.(message)
   })
   const usage = createUsageTracker()
+  // What one percent of each plan window is worth in list-price dollars,
+  // learned from consecutive readings and the calls in between.
+  const planRates = createPlanRateLearner({ path: planRatePath() })
+  void planRates.load()
+  ctx.effect?.(() => () => { void planRates.flush() })
+  // Which segment of a Claude request broke the prompt cache, per conversation.
+  const cacheBreaks = createCacheBreakBook()
+  const noteCacheReport = (/** @type {string} */ account, /** @type {any} */ report) => {
+    const key = conversationKey(account, report)
+    if (!key) return
+    cacheBreaks.observe({
+      key,
+      account,
+      model: report?.model || '',
+      shape: report?.shape,
+      usage: report?.usage,
+      ttlMs: report?.cacheTtl === '1h' ? 60 * 60 * 1000 : 5 * 60 * 1000,
+      ...(Number.isFinite(report?.startedAt) ? { startedAt: report.startedAt } : {})
+    })
+  }
+  /** A new plan reading of an account also feeds the learned rate. */
+  const notePlanReading = (/** @type {string} */ account, /** @type {any} */ headers) => {
+    if (usage.record(account, headers)) planRates.reading(account, usage.get(account))
+  }
   /** A spent plan window gets its window name and reset time from the last reading. */
   const raiseAlert = (/** @type {any} */ event) => {
     if (event?.type === 'quota') {
@@ -324,6 +353,13 @@ export async function apply(ctx, config = {}) {
       billing = undefined
     }
     if (roiProviders.has(provider) || billing === 'api') roi.record(provider, model, used, billing ? { ...extra, billing } : extra)
+    // A pinned pool member names its account; plain routes use the provider's.
+    const account = typeof extra?.account === 'string' && extra.account ? extra.account : provider
+    const usd = listPrice(provider, model, used, extra || {})
+    if (usd === undefined) planRates.unpriced(account)
+    // Background calls (titles, compaction) count toward the rate but not
+    // toward the size of "a call" that calls-left is measured in.
+    else planRates.cost(account, usd, { background: typeof extra?.purpose === 'string' && extra.purpose !== '' })
   }
   ctx.effect?.(() => () => { void roi.flush() })
   // A provider JSON body above the 1 MiB cap is dropped; say so instead of
@@ -337,8 +373,9 @@ export async function apply(ctx, config = {}) {
     claudeThinkingDisplay: config?.claudeThinkingDisplay || 'summarized',
     claudeCacheTtl: config?.claudeCacheTtl || 'auto',
     onUsage: recordUsage,
+    onCacheReport: noteCacheReport,
     onRateLimit: (provider, headers) => {
-      usage.record(provider, headers)
+      notePlanReading(provider, headers)
       noteOverage(provider)
       const warning = rateLimitWarning(headers)
       if (!warning) return
@@ -438,6 +475,26 @@ export async function apply(ctx, config = {}) {
     if (utilization !== undefined) entry.planUtilization = utilization
     return Object.keys(entry).length ? entry : undefined
   }
+  /**
+   * The share of its fullest plan window one call used, once the rate of that
+   * window is learned: list price of the call over the learned dollars per percent.
+   * @param {any} turn
+   */
+  const planShareOf = (turn) => {
+    try {
+      const served = typeof turn?.servedBy === 'string' ? parseMember(turn.servedBy) : undefined
+      if (!served || !turn.usage) return {}
+      const account = memberAccount(served)
+      const window = usage.get(account)?.windows?.[0]?.window
+      if (!window) return {}
+      const extra = served.provider === 'anthropic' ? { cacheTtl: resolveCacheTtl(config?.claudeCacheTtl || 'auto', turn.purpose) } : {}
+      const usd = listPrice(served.provider, served.model, turn.usage, extra)
+      const share = usd === undefined ? undefined : planRates.shareOf(account, window, usd)
+      return share === undefined ? {} : { planShare: { window, share } }
+    } catch {
+      return {}
+    }
+  }
   // The pool sorts with the same signals the page shows.
   const routingLedger = new RoutingLedger()
 
@@ -457,8 +514,16 @@ export async function apply(ctx, config = {}) {
         runtime: ctx.llm,
         claudeThinkingDisplay: config?.claudeThinkingDisplay || 'summarized',
         claudeCacheTtl: config?.claudeCacheTtl || 'auto',
+        poolContinuation: config?.pool?.continuation !== false,
+        onCacheReport: noteCacheReport,
+        // Learned calls left keep a plan for the conversation before its
+        // share alone would say so; an expired or foreign reading says nothing.
+planCallsLeft: (account) => {
+          const reading = usage.get(account)
+          return callsLeftOf(reading, planUtilizationOf(reading) !== undefined, reading ? planRates.estimate(account, reading) : [], Date.now())
+        },
         onRateLimit: (provider, headers) => {
-          usage.record(provider, headers)
+          notePlanReading(provider, headers)
           noteOverage(provider)
           // A changed plan band updates the model-picker badge of its route.
           hub?.notePlanReading?.(provider)
@@ -470,7 +535,7 @@ export async function apply(ctx, config = {}) {
           ctx.logger?.warn?.(`[unthrottle] ${warning}`)
         },
         onTurn: (turn) => {
-          turnLedger.record(turn)
+          turnLedger.record({ ...turn, ...planShareOf(turn) })
           const signals = turnSignals(turn)
           if (signals.provider && Number.isFinite(turn.ttftMs)) latency.record(signals.provider, turn.ttftMs)
           if (signals.provider) recordOutcome(signals.provider, turn.ok === true)
@@ -509,9 +574,14 @@ export async function apply(ctx, config = {}) {
             if (changed) ctx.logger?.info?.(`[unthrottle] pool ${pool}: served by ${event.member.key}`)
             return
           }
+          if (event.type === 'salvaged') {
+            ctx.logger?.info?.(`[unthrottle] pool ${pool}: ${event.member.key} ${event.failure.code} after complete tool calls; ending the step with them`)
+            return
+          }
           if (event.type !== 'failover') return
           const seconds = Math.round((event.cooldownMs || 0) / 1000)
-          ctx.logger?.info?.(`[unthrottle] pool ${pool}: ${event.member.key} ${event.failure.code}${event.failure.status ? ` ${event.failure.status}` : ''}, cooling ${seconds} s${event.next ? `; trying ${event.next.key}` : ''}`)
+          const action = event.continued ? 'continuing on' : 'trying'
+          ctx.logger?.info?.(`[unthrottle] pool ${pool}: ${event.member.key} ${event.failure.code}${event.failure.status ? ` ${event.failure.status}` : ''}, cooling ${seconds} s${event.next ? `; ${action} ${event.next.key}` : ''}`)
         }
       })
     } catch (error) {
@@ -677,7 +747,7 @@ export async function apply(ctx, config = {}) {
   // this plugin: a rejected subscription grant is renewed once, and a pool
   // walks once more while another member is available. Everything else goes
   // to the next listener, so dsh-llm-retry keeps its own policy and backoff.
-  const repair = createRepair({ book: hub?.cooldowns, store, pools })
+  const repair = createRepair({ book: hub?.cooldowns, store, pools, poolContinuation: config?.pool?.continuation !== false })
   ctx.on('agent/request-error', async (event, next) => {
     let decision
     try {
@@ -751,6 +821,8 @@ export async function apply(ctx, config = {}) {
     reachable,
     selection: lastSelection,
     usage,
+    planRates: (account) => planRates.estimate(account, usage.get(account)),
+    cacheBreaks: cacheBreaks.recent(),
     latency: latency.summary(),
     accounts: liveAccounts,
     health: (provider) => healthOf(provider),

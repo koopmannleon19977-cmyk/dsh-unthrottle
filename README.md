@@ -15,7 +15,7 @@ without a second subscription client per account.
 
 ![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
 
-Status: `1.4.1`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.5.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -91,6 +91,26 @@ fails over between members when one is rate limited, out of quota or down.
   90 % or more logs a warning in the harness log, the cockpit forecasts "full in
   ~n min" from the last 12 readings, and a spent window moves a pool member to
   the back.
+- **Plan rate.** The plan headers say how full a window is, never what a call
+  cost. Unthrottle learns it: between two readings of an account the window grew
+  by the calls that finished in between, whose list-price value is known, so
+  many such intervals give list-price dollars per percent of each window
+  (resets, idle gaps over 15 min, growth while no own call is open, calls
+  without a list price, per-minute budgets and overage readings are not
+  counted; growth seen while an own call is still open is carried to the
+  interval in which that call's cost arrives). Once 3 % of a window and 5 intervals were
+  observed, the cockpit quota card shows "1 % ≈ $0.83 list price · ≈ 120 calls
+  left" (calls of the recent average size), `unthrottle_status` says the same,
+  and the turn tag shows the share of the plan window a turn used. It assumes the
+  plan weighs calls by list price. Learned intervals (counts and dollars only)
+  are kept 14 days in `$DSH_HOME/unthrottle-plan-rates.json`. The pool uses it
+  too: a plan with fewer than 10 calls of the recent size left takes no more
+  background work, one with fewer than 2 no more conversation turns, even when
+  its share alone is below the 80 % and 95 % marks; the routing policies keep
+  such a plan behind the others whatever its scores. The call size is the
+  average of recent conversation calls (titles and compaction count toward the
+  rate, not toward the size), and a reading older than 30 minutes no longer
+  parks a plan.
 - **Provider hub.** 21 declarative descriptors across four protocol families;
   a user descriptor in `$DSH_HOME/providers.d` replaces a bundled one.
   See [Provider hub (BYOK)](#provider-hub-byok).
@@ -289,6 +309,7 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
       prepaid: [deepseek-account]  # routes paid outside the API: $0 for cheapest-adequate, never under the cap
     pool:
       enabled: true
+      continuation: true # keep a cut answer: whole tool calls, the next member goes on
     pools:               # failover pools under the "pool" route
       - id: auto
         name: Auto (Claude, Grok, Kimi, GLM, DeepSeek)
@@ -364,8 +385,25 @@ Chunks are held back until the first text, reasoning or tool delta. A member
 that fails before that with a rate limit, exhausted quota, auth error, server
 error, timeout, transport error, empty response, a missing route or HTTP 404
 hands the same request to the next member; a malformed request (for example
-HTTP 400) returns at once. After output has started a failure is the call's
-failure. A failed member cools down: the provider's `Retry-After` when given
+HTTP 400) returns at once. A failure after output has started is continued
+(`pool.continuation`, on by default): tool calls reach the harness only as a
+whole, so a call cut in the middle never shows; when complete tool calls are
+already visible the step ends with them, the harness runs them and the cut
+member keeps the call's usage; otherwise the next member that is not cooling
+receives the same messages plus the shown partial answer and a short reminder
+to go on from its last character (never an assistant prefill), and its text is
+merged into the open block. A repeated tail is trimmed, also a long one: text
+that restarts inside the shown tail is held while it matches and only what
+follows the end of the shown text is shown; a restart that turns into other
+words before that end was no repeat, and the held text is shown in full. The continuing member's reasoning and `replayState` are
+dropped and its usage replaces the cut member's. A continuation that adds
+nothing (only reasoning or only a repeat), or that a member refuses (even as
+malformed, since it is not the request the harness made), goes to the next
+member; at most two continuations run per call. When nobody can go on, the
+harness gets the shown text and the original failure as a finish chunk, never a
+thrown error, and the plugin's own repair hook does not re-run that step, which
+would answer a second time. With `pool.continuation: false` a failure after
+output is the call's failure and the repair hook may re-run the step, as before. A failed member cools down: the provider's `Retry-After` when given
 (capped at 6 h), otherwise 60 s for rate limits, 15 min for quota, 5 min for
 auth, 1 h for an unknown model, 30 s for transient errors and 15 s for an
 overloaded model (HTTP 529 or an in-stream `overloaded_error`, which cools only
