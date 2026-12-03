@@ -28,7 +28,10 @@ subscriptions and API keys a user already pays for into ordinary harness routes.
    plan window is worth; a request whose prompt cache misses names the segment
    that changed since the previous one (tools, system, messages), the tokens it
    rewrote and, from the lifetime the provider really wrote, whether the entry
-   expired or was evicted.
+   expired or was evicted. A fourth breakpoint on the previous user turn is a
+   hypothesis about Anthropic's roughly 20-content-block lookback
+   (`claudeSecondBreakpoint`, default on), not a measured saving; a
+   `cache_control` 400 drops it for that account and model after one retry.
 6. The turn ledger records route, member, failovers and the plan share per
    session for the turn tag under the answer; the share prices the cache write
    split the provider reported, or the asked TTL when it reported none.

@@ -118,6 +118,8 @@ export const Config = z.object({
     .description('Claude prompt-cache lifetime: auto = 1 hour for conversation turns and 5 minutes for auxiliary requests, or a fixed 5m / 1h.'),
   claudeMeterRouting: z.union([z.const('auto'), z.const('off')]).default('auto')
     .description('Whether the learned plan meter steers the plan share, the calls-left count and pool parking (auto), or is only shown, with every routing figure on the API list price (off).'),
+  claudeSecondBreakpoint: z.boolean().default(true)
+    .description('Stamp a fourth prompt-cache breakpoint on the previous user turn so tool loops stay inside Anthropic\'s 20-block lookback. Turned off per account and model once the provider rejects it.'),
   planPrices: z.object({
     anthropic: z.number().default(0).description('Monthly price of the Claude plan in USD; 0 shows the API value without a ratio.'),
     xai: z.number().default(0).description('Monthly price of the Grok plan in USD.'),
@@ -263,6 +265,7 @@ export function credentialRecords(credentials) {
  * @property {'summarized'|'omitted'} [claudeThinkingDisplay]
  * @property {'auto'|'5m'|'1h'} [claudeCacheTtl]
  * @property {'auto'|'off'} [claudeMeterRouting]
+ * @property {boolean} [claudeSecondBreakpoint]
  * @property {Record<string, number>} [planPrices]
  * @property {'private'|'public'} [edition]
  * @property {string[]} [roiExtraProviders]
@@ -304,8 +307,9 @@ export async function apply(ctx, config = {}) {
   const planRates = createPlanRateLearner({ path: planRatePath(), routing: config?.claudeMeterRouting === 'off' ? 'off' : 'auto' })
   void planRates.load()
   ctx.effect?.(() => () => { void planRates.flush() })
-  // Which segment of a Claude request broke the prompt cache, per conversation.
-  const cacheBreaks = createCacheBreakBook()
+  // Which segment of a Claude request broke the prompt cache, per conversation;
+  // the same book keeps the fourth breakpoint state and what it saved.
+  const cacheBreaks = createCacheBreakBook({ secondBreakpoint: config?.claudeSecondBreakpoint !== false })
   const noteCacheReport = (/** @type {string} */ account, /** @type {any} */ report) => {
     // Every report counts toward the write lifetimes, with or without a session.
     cacheBreaks.noteWrites({ account, requested: report?.cacheTtl, model: report?.model, split: report?.writeSplit })
@@ -319,7 +323,10 @@ export async function apply(ctx, config = {}) {
       usage: report?.usage,
       ttlMs: report?.cacheTtl === '1h' ? 60 * 60 * 1000 : 5 * 60 * 1000,
       ...(Number.isFinite(report?.startedAt) ? { startedAt: report.startedAt } : {}),
-      ...(report?.writeSplit ? { writeSplit: report.writeSplit } : {})
+      ...(report?.writeSplit ? { writeSplit: report.writeSplit } : {}),
+      ...(typeof report?.sessionId === 'string' ? { sessionId: report.sessionId } : {}),
+      ...(typeof report?.purpose === 'string' ? { purpose: report.purpose } : {}),
+      ...(report?.secondMarker === true ? { secondMarker: true } : {})
     })
   }
   /** A new plan reading of an account also feeds the learned rate. */
@@ -381,6 +388,8 @@ export async function apply(ctx, config = {}) {
     claudeCacheTtl: config?.claudeCacheTtl || 'auto',
     onUsage: recordUsage,
     onCacheReport: noteCacheReport,
+    secondBreakpoint: (account, model) => cacheBreaks.secondMarker(account, model),
+    onSecondBreakpointRejected: (account, model, reason) => cacheBreaks.rejectSecondMarker(account, model, reason),
     onRateLimit: (provider, headers) => {
       notePlanReading(provider, headers)
       noteOverage(provider)
@@ -532,6 +541,8 @@ export async function apply(ctx, config = {}) {
         claudeCacheTtl: config?.claudeCacheTtl || 'auto',
         poolContinuation: config?.pool?.continuation !== false,
         onCacheReport: noteCacheReport,
+        secondBreakpoint: (account, model) => cacheBreaks.secondMarker(account, model),
+        onSecondBreakpointRejected: (account, model, reason) => cacheBreaks.rejectSecondMarker(account, model, reason),
         // Learned calls left keep a plan for the conversation before its
         // share alone would say so; an expired or foreign reading says nothing.
 planCallsLeft: (account) => {
@@ -841,6 +852,8 @@ planCallsLeft: (account) => {
     cacheBreaks: cacheBreaks.recent(),
     cacheTtl: cacheBreaks.ttlSummary(),
     meterRouting: config?.claudeMeterRouting === 'off' ? 'off' : 'auto',
+    secondBreakpoint: cacheBreaks.secondSummary(),
+    warmCaches: cacheBreaks.warm(),
     latency: latency.summary(),
     accounts: liveAccounts,
     health: (provider) => healthOf(provider),

@@ -12,7 +12,7 @@ local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
-Status: `1.6.0`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.7.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -334,6 +334,7 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
     claudeThinkingDisplay: summarized  # summarized | omitted
     claudeCacheTtl: auto               # auto | 5m | 1h
     claudeMeterRouting: auto           # auto | off: whether the learned plan meter steers the plan share
+    claudeSecondBreakpoint: true       # a fourth marker for tool loops; off after a cache_control 400
     planPrices: { anthropic: 0, xai: 0, openai: 0 }  # USD per month; 0 shows the list price without a ratio
     roiExtraProviders: []  # further route ids counted on the ROI card
 ```

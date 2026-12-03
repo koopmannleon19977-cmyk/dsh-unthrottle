@@ -178,10 +178,23 @@ window.__ModuleLoader__.load({
       breakSystem: 'Systemblock {n} geändert',
       breakMessage: 'Verlauf ab Nachricht {n} umgeschrieben',
       break_tools: 'Tool-Schemas geändert',
+      break_params: 'Anfrage-Einstellungen geändert',
       break_expired: 'Cache nach Pause abgelaufen',
       break_evicted: 'vom Anbieter verworfen, nichts geändert',
       breakCost: '≈ {n}k Tokens neu geschrieben',
       breakHint: 'Unthrottle vergleicht jede Claude-Anfrage Abschnitt für Abschnitt mit der vorigen desselben Gesprächs und nennt den ersten, der sich geändert hat.',
+      warmShort: 'Cache {n}k',
+      warmTitle: 'Ein Modell- oder Tool-Wechsel schreibt jetzt ~{n}k Tokens neu (≈ {n} % des 5-h-Fensters, ~{n} $ Listenpreis). Läuft ab in {n} min.',
+      warmTitlePlain: 'Ein Modell- oder Tool-Wechsel schreibt jetzt ~{n}k Tokens neu (~{n} $ Listenpreis). Läuft ab in {n} min.',
+      warmPayback: 'Kontext {n}k: jede Anfrage liest ≈ {n} $ Listenpreis; Kompaktieren zahlt sich nach ≈ {n} Anfragen aus.',
+      warmPaybackMeter: 'Kontext {n}k: jede Anfrage liest ≈ {n} $ messungsgewichtet; Kompaktieren zahlt sich nach ≈ {n} Anfragen aus.',
+      secondOn: 'Zweiter Cache-Breakpoint: ~{n}k Tokens in {n} Aufrufen gespart ({n} Brüche jenseits 20 Blöcke)',
+      secondOffRejected: 'Zweiter Cache-Breakpoint: vom Anbieter abgelehnt',
+      secondOffConfig: 'Zweiter Cache-Breakpoint: in der Konfiguration aus',
+      secondLookback: 'Cache-Lookback überschritten: {n} Brüche',
+      secondHint: 'Ein vierter Marker auf dem vorigen Nutzerblock hält Tool-Schleifen innerhalb der 20-Blöcke-Rückwärtssuche; lehnt der Anbieter ihn ab, schaltet Unthrottle ihn für Konto und Modell ab.',
+      break_lookback: 'Cache-Lookback überschritten (>20 Blöcke)',
+      decimalSep: ',',
       turnPlanShareHint: 'Anteil am Plan-Fenster, den die Aufrufe dieser Runde verbraucht haben, geschätzt aus dem gelernten Kurs.',
       callsLeft: '≈ {n} Aufrufe übrig',
       rateLearning: 'Kurs wird gelernt ({n} % beobachtet)',
@@ -360,10 +373,23 @@ window.__ModuleLoader__.load({
       breakSystem: 'system block {n} changed',
       breakMessage: 'history rewritten from message {n}',
       break_tools: 'tool schemas changed',
+      break_params: 'request settings changed',
       break_expired: 'cache expired after a pause',
       break_evicted: 'dropped by the provider, nothing changed',
       breakCost: '≈ {n}k tokens rewritten',
       breakHint: 'Unthrottle compares every Claude request segment by segment with the previous one of the same conversation and names the first one that changed.',
+      warmShort: 'cache {n}k',
+      warmTitle: 'A model or tool switch now rewrites ~{n}k tokens (≈ {n} % of the 5h window, ~${n} list). Expires in {n} min.',
+      warmTitlePlain: 'A model or tool switch now rewrites ~{n}k tokens (~${n} list). Expires in {n} min.',
+      warmPayback: 'Context {n}k: each request reads ≈ ${n} list; compacting pays back after ≈ {n} requests.',
+      warmPaybackMeter: 'Context {n}k: each request reads ≈ ${n} meter-weighted; compacting pays back after ≈ {n} requests.',
+      secondOn: 'Second cache breakpoint: ~{n}k tokens saved in {n} requests ({n} breaks beyond 20 blocks)',
+      secondOffRejected: 'Second cache breakpoint: provider rejected it',
+      secondOffConfig: 'Second cache breakpoint: off in the config',
+      secondLookback: 'Cache lookback exceeded: {n} breaks',
+      secondHint: 'A fourth marker on the previous user block keeps tool loops inside the 20-block lookback; when the provider rejects it, Unthrottle turns it off for that account and model.',
+      break_lookback: 'cache lookback exceeded (>20 blocks)',
+      decimalSep: '.',
       turnPlanShareHint: 'Share of the plan window the calls of this turn used, estimated from the learned rate.',
       callsLeft: '≈ {n} calls left',
       rateLearning: 'Rate being learned ({n} % observed)',
@@ -443,6 +469,7 @@ window.__ModuleLoader__.load({
 .ut-quota-notice{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);z-index:1000;display:flex;flex-direction:column;gap:6px;max-width:520px;padding:12px 14px;border-radius:10px;border:1px solid var(--dsw-alias-state-warn-primary);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);}
 .ut-model-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .ut-model-serving{color:var(--dsw-alias-label-secondary);}
+.ut-model-warm{color:var(--dsw-alias-label-secondary);}
 .ut-tag[data-tone="idle"]{color:var(--dsw-alias-label-secondary);border-color:var(--dsw-alias-border-l2);border-style:dashed;}
 .ut-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
 .ut-btn{font:inherit;font-size:12px;padding:4px 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);cursor:pointer;}
@@ -665,7 +692,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.6.0'
+    const VERSION = '1.7.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -788,6 +815,10 @@ window.__ModuleLoader__.load({
 
     const LOGIN_WARN_S = 7 * 86_400
     const fill = (text, n) => String(text).replace('{n}', String(n))
+    /** Fill one template whose values sit in reading order, one {n} each. */
+    const fillAll = (text, values) => values.reduce((out, value) => out.replace('{n}', String(value)), String(text))
+    /** A number with the dictionary's decimal separator, e.g. 2.1 -> "2,1" in German. */
+    const decimal = (t, value, digits) => Number(value).toFixed(digits).replace('.', t('decimalSep'))
 
     /** A named account slot: lower case, a-z0-9 and hyphen, 24 characters at most. */
     const accountSlot = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 24)
@@ -1405,7 +1436,7 @@ window.__ModuleLoader__.load({
 
     // lib/cockpit/ui/roi-card.js
     /** What this month's use would have cost at API list prices, per provider. */
-    function RoiCard({ roi, latency, cacheBreaks, cacheTtl, t }) {
+    function RoiCard({ roi, latency, cacheBreaks, cacheTtl, secondBreakpoint, t }) {
       const rows = (roi && roi.providers) || []
       if (!rows.length) return null
       const usd = (value) => `$${value.toFixed(2)}`
@@ -1445,6 +1476,28 @@ window.__ModuleLoader__.load({
           return h('div', { className: 'ut-row', key: `${provider}-ttl-${entry.model || ''}`, title: t('ttlHint') },
             h('span', { className: warn ? 'ut-warn' : 'ut-sub' }, entry.model ? `${entry.model} · ${text}` : text))
         })
+      // The fourth cache breakpoint: its state per model, what it saved and which
+      // breaks crossed the lookback. A model with nothing to report stays away.
+      const secondLines = (provider) => (secondBreakpoint || [])
+        .filter(item => item && (item.account === provider || String(item.account).startsWith(`${provider}@`)))
+        .map(entry => {
+          const model = entry.model ? `${entry.model} · ` : ''
+          if (entry.state === 'off') {
+            const text = entry.reason === 'config' ? t('secondOffConfig') : t('secondOffRejected')
+            return h('div', { className: 'ut-row', key: `${provider}-second-${entry.model || ''}`, title: t('secondHint') },
+              h('span', { className: 'ut-warn' }, `${model}${text}`))
+          }
+          if (entry.savedRequests > 0) {
+            const text = fillAll(t('secondOn'), [Math.round(entry.savedTokens / 1000), entry.savedRequests, entry.lookbackBreaks])
+            return h('div', { className: 'ut-row', key: `${provider}-second-${entry.model || ''}`, title: t('secondHint') },
+              h('span', { className: 'ut-sub' }, `${model}${text}`))
+          }
+          if (entry.lookbackBreaks > 0) {
+            return h('div', { className: 'ut-row', key: `${provider}-second-${entry.model || ''}`, title: t('secondHint') },
+              h('span', { className: 'ut-sub' }, `${model}${fill(t('secondLookback'), entry.lookbackBreaks)}`))
+          }
+          return null
+        })
       // The newest prompt-cache break of the provider: where it broke and what it cost.
       const breakLine = (provider) => {
         const event = (cacheBreaks || []).find(entry => entry.account === provider || String(entry.account).startsWith(`${provider}@`))
@@ -1470,6 +1523,7 @@ window.__ModuleLoader__.load({
           row.unpriced > 0 && row.calls > row.unpriced ? h('span', { className: 'ut-sub' }, `${row.unpriced} ${t('roiUnpricedCalls')}`) : null,
           cacheLine(row),
           ...ttlLines(row.provider),
+          ...secondLines(row.provider),
           breakLine(row.provider),
           latencyLine(row.provider))))
     }
@@ -1546,7 +1600,7 @@ window.__ModuleLoader__.load({
         (status.quota || []).length
           ? h('div', { className: 'ut-root' }, ...status.quota.map(entry => h(QuotaCard, { key: entry.provider, entry, t })))
           : h('div', { className: 'ut-section' }, h('span', { className: 'ut-none' }, t('noQuota'))),
-        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, cacheTtl: status.cacheTtl, t }))
+        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, cacheTtl: status.cacheTtl, secondBreakpoint: status.secondBreakpoint, t }))
     }
 
     // lib/cockpit/ui/serving.js
@@ -1631,8 +1685,49 @@ window.__ModuleLoader__.load({
     }
 
     // lib/cockpit/ui/model-label.js
+    /** Prompt size from which a warm cache is worth the label suffix. */
+    const WARM_FROM_TOKENS = 50_000
+
+    /**
+     * The warm prompt cache of this session, when it is large and alive enough to
+     * name: the status carries one entry per session with the list price of
+     * rewriting it.
+     * @param {any} status
+     * @param {string} sessionId
+     */
+    function warmCacheOf(status, sessionId) {
+      if (!sessionId) return undefined
+      const entries = Array.isArray(status && status.warmCaches) ? status.warmCaches : []
+      const entry = entries.find(item => item && item.session === sessionId)
+      if (!entry || typeof entry.promptTokens !== 'number' || entry.promptTokens < WARM_FROM_TOKENS) return undefined
+      if (typeof entry.expiresInS !== 'number' || entry.expiresInS <= 0) return undefined
+      return entry
+    }
+
+    /**
+     * The suffix and its title: what a model or tool switch would rewrite right
+     * now, the share of the learned 5-hour window, the list price and the expiry,
+     * plus the compaction payback once the context is large enough.
+     * @param {(key: string) => string} t
+     * @param {any} entry
+     */
+    function warmText(t, entry) {
+      if (typeof entry.rewriteUsd !== 'number') return undefined
+      const k = Math.round(entry.promptTokens / 1000)
+      const minutes = Math.max(1, Math.ceil(entry.expiresInS / 60))
+      const usd = decimal(t, entry.rewriteUsd, 2)
+      const pct = entry.rewritePct && typeof entry.rewritePct.pct === 'number' ? decimal(t, entry.rewritePct.pct, 1) : undefined
+      const title = pct !== undefined
+        ? fillAll(t('warmTitle'), [k, pct, usd, minutes])
+        : fillAll(t('warmTitlePlain'), [k, usd, minutes])
+      const payback = typeof entry.readUsd === 'number' && typeof entry.paybackRequests === 'number'
+        ? ` ${fillAll(t(entry.weighted === true ? 'warmPaybackMeter' : 'warmPayback'), [k, decimal(t, entry.readUsd, 2), entry.paybackRequests])}`
+        : ''
+      return { short: fill(t('warmShort'), k), title: `${title}${payback}` }
+    }
+
     /** The pool's own label plus the member that served its last turn. */
-    function PoolLabel({ name, poolId, t }) {
+    function PoolLabel({ name, poolId, t, warm }) {
       const status = useServingStatus()
       const member = servedByOf(status, poolId)
       const short = member ? member.split('/').pop() : ''
@@ -1640,17 +1735,19 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'ut-model-label', title: member ? `${t('servedBy')} ${member}` : undefined },
         name,
         short ? h('span', { className: 'ut-model-serving' }, ` · ${short}`) : null,
-        full && full.utilization >= 0.9 ? h('span', { className: 'ut-model-warn' }, ` · ${Math.round(full.utilization * 100)} %`) : null)
+        full && full.utilization >= 0.9 ? h('span', { className: 'ut-model-warn' }, ` · ${Math.round(full.utilization * 100)} %`) : null,
+        warm ? h('span', { className: 'ut-model-warm', title: warm.title }, ` · ${warm.short}`) : null)
     }
 
     /** A plan route's label with a warning once its fullest window passes 90 %. */
-    function PlanLabel({ name, provider, t }) {
+    function PlanLabel({ name, provider, t, warm }) {
       const status = useServingStatus()
       const full = fullestWindow(status, provider)
       const warn = full && full.utilization >= 0.9
       return h('span', { className: 'ut-model-label', title: warn ? `${t('quotaNearly')} ${full.window || ''}` : undefined },
         name,
-        warn ? h('span', { className: 'ut-model-warn' }, ` · ${Math.round(full.utilization * 100)} %`) : null)
+        warn ? h('span', { className: 'ut-model-warn' }, ` · ${Math.round(full.utilization * 100)} %`) : null,
+        warm ? h('span', { className: 'ut-model-warm', title: warm.title }, ` · ${warm.short}`) : null)
     }
 
     /**
@@ -1665,6 +1762,10 @@ window.__ModuleLoader__.load({
       const name = model.name || model.id || ''
       const provider = props.provider && props.provider.id
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+      // The same session id the cache report carries: the label only names the warm
+      // cache of its own conversation, never another one's.
+      const warmEntry = warmCacheOf(useServingStatus(), sessionId)
+      const warm = warmEntry ? warmText(t, warmEntry) : undefined
       const isTrigger = props.placement === 'trigger'
       const claim = useRef({})
       const poolId = provider === 'pool' ? model.id : undefined
@@ -1680,9 +1781,9 @@ window.__ModuleLoader__.load({
           applySelection()
         }
       }, [isTrigger, provider, poolId, sessionId])
-      if (!provider || !model.id) return h('span', { className: 'ut-model-label' }, name)
-      if (provider === 'pool') return h(PoolLabel, { name, poolId: model.id, t })
-      return h(PlanLabel, { name, provider, t })
+      if (!provider || !model.id) return h('span', { className: 'ut-model-label' }, name, warm ? h('span', { className: 'ut-model-warm', title: warm.title }, ` · ${warm.short}`) : null)
+      if (provider === 'pool') return h(PoolLabel, { name, poolId: model.id, t, warm })
+      return h(PlanLabel, { name, provider, t, warm })
     }
 
     // lib/cockpit/ui/turn-tag.js
