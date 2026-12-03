@@ -28,11 +28,34 @@ Harness-Routen.
    sonst setzt das nächste bereite Mitglied den gezeigten Text fort
    (`pool.continuation`).
 5. Aus den Plan-Headern und dem Listenpreis jedes Aufrufs lernt Unthrottle, was
-   ein Prozent eines Plan-Fensters wert ist; bei Claude-Anfragen nennt es
-   außerdem den Abschnitt, der den Prompt-Cache gebrochen hat, wenn eine Anfrage
-   weniger liest, als die vorige geschrieben hat.
+   ein Prozent eines Plan-Fensters wert ist; eine Anfrage, deren Prompt-Cache
+   verfehlt wird, nennt den Abschnitt, der sich seit der vorigen geändert hat
+   (Tools, System, Verlauf), die neu geschriebenen Tokens und, aus der vom
+   Anbieter tatsächlich geschriebenen Lebensdauer, ob der Eintrag abgelaufen
+   oder verdrängt wurde.
 6. Das Turn-Protokoll hält Route, Mitglied, Ausweichversuche und den Plan-Anteil
-   je Sitzung fest, für die Markierung unter der Antwort.
+   je Sitzung fest, für die Markierung unter der Antwort; der Anteil bepreist die
+   vom Anbieter gemeldete Cache-Schreib-Aufteilung, sonst die angefragte TTL.
+7. Dieselben Intervalle tragen in einer zweiten Datei die Token-Klassen ihrer
+   Aufrufe (ungecachte Eingabe, Cache-Lesen, 5m- und 1h-Cache-Schreiben,
+   Ausgabe, je gewichtet mit dem Listen-Eingabepreis des Modells und noch einmal
+   mit den Listenpreisen der Klassen selbst), verknüpft über den Zeitpunkt des
+   Intervalls. `lib/meter.js` schätzt per nichtnegativer Kleinster-Quadrate-
+   Rechnung mit einem gesetzten Bootstrap auf den älteren vier Fünfteln der
+   Blöcke, was der Plan je Klasse rechnet, berichtet jede Klasse gegen ihren
+   eigenen Listenpreis, prüft erst ab 5 % Kostenanteil einer Klasse und beurteilt
+   das zurückgehaltene Fünftel: die Messung muss es um ein Zehntel gewinnen, um zu
+   übernehmen, und darf um ein Zehntel verlieren, bevor sie zurückgibt.
+   Plan-Anteil, Restaufrufe und Pool-Parken folgen diesen Gewichten nur, solange
+   die Messung das Fensterwachstum besser vorhersagt als das Listenpreis-Modell;
+   sonst rechnet der Listenpreis, und der Status nennt Modell und Grund (siehe
+   README, „Meter calibration"). `claudeMeterRouting: off` zeigt die Messung,
+   lässt sie aber nicht steuern: jede Routing-Zahl bleibt am API-Listenpreis.
+8. Die Antwort von Anthropic enthält ihre eigene Aufteilung jedes Cache-Schreibens
+   auf 5m und 1h; der Provider liest sie (`cacheWriteSplit`) und reicht sie intern
+   im `extra` der Nutzungsmeldung an die Statistik weiter, sodass die Messung 5m-
+   und 1h-Schreiben nach dem bepreist, was die API wirklich geschrieben hat; der
+   Usage-Chunk des Harness bleibt frei von der Aufteilung.
 
 ## Anbieter-Deskriptoren
 
@@ -69,15 +92,54 @@ eingehängt sind, und rendert hinter einem Absturzschutz.
 |---|---|
 | `$DSH_HOME/unthrottle-roi.json` | Aufrufe, Tokens, Listenpreis-Wert und Cache-Trefferquote je Anbieter und Monat |
 | `$DSH_HOME/unthrottle-pool.json` | bedienendes Mitglied und letzte Ausweichversuche je Pool |
-| `$DSH_HOME/unthrottle-plan-rates.json` | je Konto und Plan-Fenster: Zeitpunkt, Wachstum des Fensters und Listenpreis-Dollar je Intervall (14 Tage) |
+| `$DSH_HOME/unthrottle-plan-rates.json` | je Konto und Plan-Fenster: Zeitpunkt, Wachstum des Fensters und Listenpreis-Dollar je Intervall, Format 1 (14 Tage) |
+| `$DSH_HOME/unthrottle-plan-features.json` | je Konto und Plan-Fenster: die Token-Klassen-Summen je Intervall zum Listen-Eingabepreis und zu den Listenpreisen der Klassen, dazu der Eingabepreis der dominierenden Familie, über den Zeitpunkt mit den Kursen verknüpft (14 Tage) |
 | `$DSH_HOME/unthrottle-client.json` | Slot-Meldungen der Seite (IDs, Theme-Hinweis, kein Text) |
 | `$DSH_HOME/.credentials.yaml` | Grants (`unthrottle/<provider>`) und BYOK-Key-Refs |
+
+## Twin (Offline-Replay)
+
+`node bin/twin.mjs` (`dsh-unthrottle twin`) liest `$DSH_HOME/sessions` nur
+lesend und dekodiert jede `session.v4.jsonl.zstd` Frame für Frame; kein
+Modellaufruf, keine Netzwerkanfrage. `--until` ist der Snapshot-Zeitpunkt
+(Standard: der Start des Laufs). Jede gemessene `assistant/message` wird zu
+einer Anfrage mit Prompt (ungecachter Input + Cache-Read + Write), gemessenem
+Cache-Read und -Write, den Bruch-Ereignissen seit der vorigen Anfrage
+(Toolset-Wechsel, Compaction, Modellwechsel, geschrumpfter Prompt, Leerlauf) und
+dem Digest ihres statischen Präfixes (Tool-Schemata plus System-Prompt);
+Subagent-Sessions behalten Elternteil und Lebendfenster, und eine
+Compaction-Zusammenfassung ist der Hintergrundaufruf, dessen Usage im Log steht.
+`lib/twin/simulate.js` spielt diese Anfragen unter acht Strategien nach (P0
+aktuell, P1 alle 1h, P2 alle 5m, P3 Retention beim Spawn, P4a/P4b frühere
+Compaction, P5 eingefrorenes Toolset mit Tool-Vereinigung, P5b dasselbe
+Einfrieren ohne diese Kosten) mit einem Cache-Eintrag je Konversation:
+der Eintrag hält den cachebaren Prompt, ein lebender Eintrag liefert einen Read
+des kürzeren Prompts, alles andere wird geschrieben, Brüche schreiben den Prompt
+neu, und ungecachter Input wird mit dem Input-Gewicht bepreist, nie
+geschrieben. Eine Lernhälfte der Sessions lernt das sitzungsübergreifende
+statische Präfix, das eine erste Anfrage lesen kann, den nach einer Compaction
+erhaltenen Anteil (eine Compaction ohne gemessenen Read zählt als null) und den
+Anteil des eigenen Prompts, den ein Zusammenfassungsaufruf liest; ein
+Hintergrundaufruf mit Zweck ist ein frischer Prompt. P4 zahlt den
+Zusammenfassungsaufruf jeder simulierten Compaction mit diesem gemessenen
+Anteil, P5 die Tool-Vereinigung (ein Proxy, ohne gelernte Präfixgröße eine
+Obergrenze) und P5b nichts (die Untergrenze); der Bericht zeigt die
+Tool-Strategie als Spanne P5b..P5 und empfiehlt sie nie. Jede Strategie trägt
+ein Learn- und ein Holdout-Delta gegen P0, die
+Tabelle rankt nach dem Holdout-Delta; eine Empfehlung verlangt eine Ersparnis
+auf beiden Hälften von mindestens zwei Prozentpunkten auf der Holdout-Hälfte,
+eine kalibrierte Holdout-Wiederholung und zwei nicht leere Hälften, sonst nennt
+der Bericht den Grund. Über 5 % Abweichung bei Reads oder Writes druckt er die
+Zahlen ohne Empfehlung und zeigt die Sensitivität der P4-Deltas gegenüber dem
+Summary-Read-Anteil (0/1) und der P0-Kalibrierung gegenüber dem erhaltenen
+Anteil (0/1); der Rest wird je Ursache und Herkunft ausgewiesen. `--weights live` gehört zur Full-Edition: sie bepreist die Wiederholung mit den Klassen-Vielfachen der Claude-Plan-Messung, und ein Build ohne diese Route hat keine Messung zu lesen; hier gelten die Listen-Multiplikatoren oder eine Gewichtsdatei.
 
 ## Tests und Releases
 
 `npm test` führt die `node:test`-Suite aus (mehr als 1.000 Tests), `npm run
 coverage` verlangt 90 % Zeilen und 84 % Zweige plus eigene Zweig-Untergrenzen für
-Pool, Hub-Adapter und Grant-Speicher, und `npm run build:public` erzeugt die
+Pool, Hub-Adapter und Grant-Speicher sowie 90 % Zeilen und 85 % Zweige für die
+Meter-Kalibrierung und den 1h-Schreib-Zähler, und `npm run build:public` erzeugt die
 öffentliche Ausgabe ohne Claude-Abo-Route und deren Identität; der Build schreibt
 deren README um und verweigert eine Kopie, die noch das private
 Installationsbeispiel, `link:`, `Claude Pro/Max` oder `verified end to end`

@@ -170,6 +170,11 @@ window.__ModuleLoader__.load({
       rateLine: '1 % ≈ {n} Listenpreis',
       turnPlanShare: 'Plan ≈ {n}',
       breakLast: 'Letzter Cache-Bruch',
+      ttlHonored: 'Cache-Writes als 1 h: {n} %',
+      ttlNotHonored: '1 h angefordert, als 5 min geschrieben',
+      ttlMixed: 'Cache-Writes nur zu {n} % als 1 h',
+      ttlUnreported: 'Anbieter meldet die Cache-Lebensdauer nicht',
+      ttlHint: 'Anteil der Cache-Writes, die der Anbieter wie angefordert mit 1 Stunde Lebensdauer geschrieben hat (aus usage.cache_creation jeder Antwort).',
       breakSystem: 'Systemblock {n} geändert',
       breakMessage: 'Verlauf ab Nachricht {n} umgeschrieben',
       break_tools: 'Tool-Schemas geändert',
@@ -181,7 +186,11 @@ window.__ModuleLoader__.load({
       callsLeft: '≈ {n} Aufrufe übrig',
       rateLearning: 'Kurs wird gelernt ({n} % beobachtet)',
       rateLearningHint: 'Unthrottle lernt aus aufeinanderfolgenden Plan-Ständen und dem Listenpreis der Aufrufe dazwischen, was 1 % dieses Fensters wert ist. Ab 3 % beobachteter Nutzung erscheint der Kurs.',
-      rateHint: 'Gelernt aus {n} Intervallen; nimmt an, dass der Plan Aufrufe nach Listenpreis gewichtet.',
+      rateHint: 'Gelernt aus {n} Intervallen: Listenpreis-Dollar je Prozent des Fensters. Wie der Plan die Token-Klassen gewichtet, steht in der Messung.',
+      meterRead: 'Messung Lesen {n}× Liste',
+      meterPercent: '1 % ≈ {n} Lese-Tokens',
+      meterLearning: 'Messung lernt ({n})',
+      meterHint: 'Was der Plan je Token-Klasse rechnet, relativ zum Listenpreis: 1,0 = wie Listenpreis. 1 % des Fensters kauft so viele Cache-Lese-Tokens. Solange die Messung lernt oder außerhalb der Stichprobe schlechter rät als der Listenpreis, rechnet Unthrottle mit dem Listenpreis.',
       roiTitle: 'Wert zum API-Listenpreis',
       roiPrices: 'Preise Stand',
       roiCalls: 'Aufrufe',
@@ -343,6 +352,11 @@ window.__ModuleLoader__.load({
       rateLine: '1 % ≈ {n} list price',
       turnPlanShare: 'plan ≈ {n}',
       breakLast: 'Last cache break',
+      ttlHonored: '1h cache writes: {n} %',
+      ttlNotHonored: '1h requested, written as 5 min',
+      ttlMixed: 'only {n} % of cache writes as 1h',
+      ttlUnreported: 'provider does not report the cache lifetime',
+      ttlHint: 'Share of cache writes the provider wrote with the requested 1-hour lifetime (from usage.cache_creation of every response).',
       breakSystem: 'system block {n} changed',
       breakMessage: 'history rewritten from message {n}',
       break_tools: 'tool schemas changed',
@@ -354,7 +368,11 @@ window.__ModuleLoader__.load({
       callsLeft: '≈ {n} calls left',
       rateLearning: 'Rate being learned ({n} % observed)',
       rateLearningHint: 'Unthrottle learns what 1 % of this window is worth from consecutive plan readings and the list price of the calls in between. The rate shows once 3 % of use has been observed.',
-      rateHint: 'Learned from {n} intervals; assumes the plan weighs calls by list price.',
+      rateHint: 'Learned from {n} intervals: list-price dollars per percent of the window. The plan per-class weighting is what the meter reports.',
+      meterRead: 'meter read {n}x list',
+      meterPercent: '1 % ≈ {n} reads',
+      meterLearning: 'meter learning ({n})',
+      meterHint: 'What the plan meters per token class, relative to the API list price: 1.0 = like the list price. One percent of the window buys this many cache-read tokens. While the meter is learning, or predicts worse out of sample than the list price, Unthrottle weighs by list price.',
       roiTitle: 'Value at API list prices',
       roiPrices: 'prices as of',
       roiCalls: 'calls',
@@ -647,7 +665,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.5.0'
+    const VERSION = '1.6.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -1312,20 +1330,54 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    /** A token count as the card shows it: one decimal below ten million, whole above. */
+    function tokenCount(tokens) {
+      return tokens >= 1e6 ? `${(tokens / 1e6).toFixed(tokens >= 1e7 ? 0 : 1)} M` : tokens >= 1e3 ? `${Math.round(tokens / 1e3)} k` : String(tokens)
+    }
+
+    /** A weight relative to its own list price: 1.0 = metered like the list. */
+    const listMultiple = (value) => value.toFixed(value < 0.1 ? 2 : 1)
+
+    /**
+     * The meter part of a window line: the read class against its list price and
+     * what one percent of the window buys in reads while the meter is in use, or how
+     * far it has come while it is still learning. A window without a single interval
+     * gets no part at all.
+     * @param {any} meter
+     * @param {(key: string) => string} t
+     */
+    function meterPart(meter, t) {
+      if (!meter || !(meter.intervals > 0)) return undefined
+      if (meter.status !== 'ready') return fill(t('meterLearning'), `${meter.intervals}/${meter.needed}`)
+      const read = meter.multipliers?.cacheRead
+      const parts = []
+      if (read) parts.push(fill(t('meterRead'), listMultiple(read.estimate)))
+      if (meter.tokensPerPercent?.cacheRead) parts.push(fill(t('meterPercent'), tokenCount(meter.tokensPerPercent.cacheRead)))
+      return parts.length ? parts.join(' · ') : undefined
+    }
+
     /**
      * What one percent of a window is worth, once learned, and how many calls of
-     * the recent size are left in it.
+     * the recent size are left in it; the meter part says how the plan weighs a
+     * read token against its list price.
      * @param {any} rate
      * @param {(key: string) => string} t
      */
     function rateLine(rate, t) {
       if (!rate) return null
+      const parts = []
       if (rate.learning || !(rate.usdPerPercent > 0)) {
-        return h('span', { className: 'ut-meta', title: t('rateLearningHint') }, fill(t('rateLearning'), Math.round((rate.observed || 0) * 100)))
+        parts.push(fill(t('rateLearning'), Math.round((rate.observed || 0) * 100)))
+      } else {
+        parts.push(fill(t('rateLine'), `$${rate.usdPerPercent.toFixed(2)}`))
+        if (Number.isInteger(rate.callsLeft)) parts.push(fill(t('callsLeft'), rate.callsLeft))
       }
-      const parts = [fill(t('rateLine'), `$${rate.usdPerPercent.toFixed(2)}`)]
-      if (Number.isInteger(rate.callsLeft)) parts.push(fill(t('callsLeft'), rate.callsLeft))
-      return h('span', { className: 'ut-meta', title: fill(t('rateHint'), rate.intervals) }, parts.join(' · '))
+      const meter = meterPart(rate.meter, t)
+      if (meter) parts.push(meter)
+      const title = parts.length > 1 && meter
+        ? `${rate.learning ? t('rateLearningHint') : fill(t('rateHint'), rate.intervals)} · ${t('meterHint')}`
+        : rate.learning ? t('rateLearningHint') : fill(t('rateHint'), rate.intervals)
+      return h('span', { className: 'ut-meta', title }, parts.join(' · '))
     }
 
     function QuotaCard({ entry, t }) {
@@ -1353,7 +1405,7 @@ window.__ModuleLoader__.load({
 
     // lib/cockpit/ui/roi-card.js
     /** What this month's use would have cost at API list prices, per provider. */
-    function RoiCard({ roi, latency, cacheBreaks, t }) {
+    function RoiCard({ roi, latency, cacheBreaks, cacheTtl, t }) {
       const rows = (roi && roi.providers) || []
       if (!rows.length) return null
       const usd = (value) => `$${value.toFixed(2)}`
@@ -1379,6 +1431,20 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'ut-row', key: `${row.provider}-cache` },
           h('span', { className: m < 70 ? 'ut-warn' : 'ut-sub' }, text))
       }
+      // Whether the 1-hour cache Unthrottle asks for is written as 1-hour entries.
+      // One row per model; a model still being measured shows nothing yet.
+      const ttlLines = (provider) => (cacheTtl || [])
+        .filter(item => item.account === provider && item.requested === '1h' && item.verdict !== 'learning')
+        .map(entry => {
+          const pct = Math.round((entry.honoredShare ?? 0) * 100)
+          const text = entry.verdict === 'honored' ? fill(t('ttlHonored'), pct)
+            : entry.verdict === 'not-honored' ? t('ttlNotHonored')
+              : entry.verdict === 'mixed' ? fill(t('ttlMixed'), pct)
+                : t('ttlUnreported')
+          const warn = entry.verdict === 'not-honored' || entry.verdict === 'mixed'
+          return h('div', { className: 'ut-row', key: `${provider}-ttl-${entry.model || ''}`, title: t('ttlHint') },
+            h('span', { className: warn ? 'ut-warn' : 'ut-sub' }, entry.model ? `${entry.model} · ${text}` : text))
+        })
       // The newest prompt-cache break of the provider: where it broke and what it cost.
       const breakLine = (provider) => {
         const event = (cacheBreaks || []).find(entry => entry.account === provider || String(entry.account).startsWith(`${provider}@`))
@@ -1403,6 +1469,7 @@ window.__ModuleLoader__.load({
             : null,
           row.unpriced > 0 && row.calls > row.unpriced ? h('span', { className: 'ut-sub' }, `${row.unpriced} ${t('roiUnpricedCalls')}`) : null,
           cacheLine(row),
+          ...ttlLines(row.provider),
           breakLine(row.provider),
           latencyLine(row.provider))))
     }
@@ -1479,7 +1546,7 @@ window.__ModuleLoader__.load({
         (status.quota || []).length
           ? h('div', { className: 'ut-root' }, ...status.quota.map(entry => h(QuotaCard, { key: entry.provider, entry, t })))
           : h('div', { className: 'ut-section' }, h('span', { className: 'ut-none' }, t('noQuota'))),
-        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, t }))
+        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, cacheTtl: status.cacheTtl, t }))
     }
 
     // lib/cockpit/ui/serving.js

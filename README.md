@@ -12,7 +12,7 @@ local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
-Status: `1.5.0`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.6.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -91,7 +91,11 @@ adds the Claude subscription route and documents its live checks.
   left" (calls of the recent average size), `unthrottle_status` says the same,
   and the turn tag shows the share of the plan window a turn used. It assumes the
   plan weighs calls by list price. Learned intervals (counts and dollars only)
-  are kept 14 days in `$DSH_HOME/unthrottle-plan-rates.json`. The pool uses it
+  are kept 14 days in `$DSH_HOME/unthrottle-plan-rates.json`, and the token
+  classes of the same intervals in `$DSH_HOME/unthrottle-plan-features.json`,
+  joined on the interval timestamp; the plan-rate file keeps the format 1.5.0
+  writes, so a process on that release neither loses a rate nor sees anything
+  new. The pool uses both
   too: a plan with fewer than 10 calls of the recent size left takes no more
   background work, one with fewer than 2 no more conversation turns, even when
   its share alone is below the 80 % and 95 % marks; the routing policies keep
@@ -99,6 +103,22 @@ adds the Claude subscription route and documents its live checks.
   average of recent conversation calls (titles and compaction count toward the
   rate, not toward the size), and a reading older than 30 minutes no longer
   parks a plan.
+- **Meter calibration belongs to the full edition.** It learns what the Claude
+  plan meter weighs per token class from the plan own window headers. This build
+  has no Claude subscription route, so nothing calibrates here and every plan
+  figure is the API list price.
+
+- **Twin (offline replay).** `dsh-unthrottle twin` reads the harness's own
+  session logs (read-only, no model call, no network) and replays every Claude
+  request under eight prompt-cache and context policies: the current behaviour,
+  all-1h, all-5m, retention while a subagent is live, an earlier compaction at
+  300k or 400k prompt tokens, and a frozen toolset two ways (with the union
+  tool cost as the upper bound, without it as the lower bound). A repeated
+  message id is dropped and counted, so one message is never replayed twice.
+  It reports each policy's
+  weighted cost delta against today's policy overall and per week, and only
+  recommends one after the current policy reproduced the measured cache reads
+  and writes within 5 %. See [Twin](#twin).
 - **Provider hub.** 21 declarative descriptors across four protocol families;
   a user descriptor in `$DSH_HOME/providers.d` replaces a bundled one.
   See [Provider hub (BYOK)](#provider-hub-byok).
@@ -216,8 +236,8 @@ restart.
 
 The `bin` entry installs one dispatcher command, `dsh-unthrottle`
 (`bin/unthrottle.mjs`), which forwards to these scripts with the same arguments
-and exit code: `dsh-unthrottle <login|providers|smoke|status>` means
-`login.mjs login <provider>`, `providers.mjs`, `smoke.mjs` and
+and exit code: `dsh-unthrottle <login|providers|twin|smoke|status>` means
+`login.mjs login <provider>`, `providers.mjs`, `twin.mjs`, `smoke.mjs` and
 `login.mjs status`. It forwards the other subcommands too (`accounts`, `switch`,
 `test`, `doctor`, `usage`, `migrate`, and `ack` in the full edition); an
 unknown subcommand prints the usage and exits 2.
@@ -230,6 +250,8 @@ node bin/login.mjs login openai --new-registration  # forget a kept app registra
 node bin/login.mjs login antigravity      # loopback OAuth + PKCE + CSRF state check
 node bin/login.mjs doctor                 # per provider: token state, refresh, live catalog
 node bin/login.mjs migrate                # move 0.2–0.4 copies into records (DSH closed)
+node bin/twin.mjs --since 2026-11-26     # offline replay: which cache policy would have cost least
+node bin/twin.mjs --json                   # the same report, machine-readable
 node bin/smoke.mjs xai grok-4.7
 ```
 
@@ -311,6 +333,7 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
       antigravity: false
     claudeThinkingDisplay: summarized  # summarized | omitted
     claudeCacheTtl: auto               # auto | 5m | 1h
+    claudeMeterRouting: auto           # auto | off: whether the learned plan meter steers the plan share
     planPrices: { anthropic: 0, xai: 0, openai: 0 }  # USD per month; 0 shows the list price without a ratio
     roiExtraProviders: []  # further route ids counted on the ROI card
 ```
@@ -890,6 +913,95 @@ All of this goes through `POST /api/unthrottle/provider`, an owner-only route. A
 key never comes back in an answer, a log line or the status snapshot; upstream
 error text has the key cut out by value before it is shortened. The agent tool
 cannot store, remove or approve anything.
+
+## Twin
+
+`dsh-unthrottle twin` (also `node bin/twin.mjs`) answers a question no vendor
+report answers: which prompt-cache and context policy would have cost the least
+on the sessions that already ran. It reads the harness's own logs under
+`$DSH_HOME/sessions` — read-only, no model call, no network — decodes the zstd
+frame chain of every `session.v4.jsonl.zstd` and turns each measured
+`assistant/message` into a request: its prompt tokens (uncached input + cache
+read + cache write), the tokens it really read and wrote, the events that break
+a cached prefix (a changed tool list, a compaction, a model switch, a shrunken
+prompt, the idle gap) and the digest of its static prefix (tool schemas plus
+system prompt), so two sessions can share it. Compaction summaries are replayed
+where the log carries their usage; other background calls (title generation,
+web-search planning) are counted with and without usage but cannot be replayed.
+
+Usage: `dsh-unthrottle twin [--sessions <dir>] [--since <iso>] [--until <iso>] [--weights <file>] [--json]`,
+plus `--input-price` and `--percent-rate` for the plan share. `--until` is the
+snapshot time (default: the start of the run): files and events after it are
+ignored, so two runs with the same snapshot agree.
+
+The replay models Anthropic's prefix cache: the cached entry is the cacheable
+part of the previous request's prompt (everything except the uncached input,
+which is never written and is priced at the input weight in every policy); a
+request reads the smaller of the two entries while it is alive and writes the
+rest; an entry dies after its TTL (5 minutes or 1 hour) and every read and write
+refreshes it; compaction, a model switch, a rewritten (shrunken) prompt and —
+unless frozen — a toolset change break it. Two effects are learned from the logs
+on one half of the sessions and applied to the other: a first request reads the
+static prefix another session wrote within the TTL, and the first request after
+a compaction reads the share of the prompt DSH retained (a compaction without a
+measured read counts as zero). A background call with a purpose is a fresh
+prompt; a simulated compaction summary reads the measured share of its own
+prompt, learned from the real summary calls. Sessions are split by id hash.
+Every policy carries a learn delta and a holdout delta against P0; the table
+ranks by the holdout delta. A policy is recommended only when it saves on both
+halves and by at least two percentage points on the holdout, the holdout replay
+is calibrated, and neither half is empty; otherwise the table prints the reason.
+The report also prints how the P4 deltas move when the summary read share is 0
+or 1, and how the P0 calibration moves when the retained share is 0 or 1. Policy
+P0 is the router as it runs today: one hour for turns, five minutes for a
+background call with a purpose, matching `resolveCacheTtl('auto', purpose)`.
+
+| Policy | Levers |
+|---|---|
+| P0 | current: 1h for turns, 5m for background calls with a purpose |
+| P1 | 1h for every call |
+| P2 | 5m for every call |
+| P3 | the request directly before a child start (within 5 minutes) gets 1h, else P0 |
+| P4a / P4b | P0 plus an earlier compaction at 300k / 400k prompt tokens, dropping to the median measured post-compaction size; each simulated compaction pays one summary call (the measured share of its prompt is read, the rest is written at the 5m weight, plus the median measured summary output) |
+| P5 | P0 without the breaks a toolset change causes, plus the union tool cost learned from the static prefixes (a proxy for tool tokens; an upper bound when no size could be learned) |
+| P5b | the same freeze without the union cost: the later tools are simply dropped (the lower bound of the span; a tool policy is never recommended, because dropping tools mid-session costs capability) |
+
+Cost is a weighted token sum in input-token equivalents. The defaults are the
+API list multipliers (read 0.1, 5-minute write 1.25, 1-hour write 2, output 5,
+input 1); `--weights <file>` takes them from a JSON document, flat or under
+`multipliers`/`classes`, and `--input-price` plus `--percent-rate` add the
+plan share. `--weights live` belongs to the full edition: it prices the replay with the
+per-class multiples the Claude plan meter learned, and a build without that
+route has no meter to read. The list multipliers above or a weights file are
+the only weights here.
+Calibration compares P0's simulated reads and writes with the
+measured ones only; more than 5 % error on either marks the holdout replay
+"not calibrated" and suppresses the recommendation — the numbers are still
+printed. The table shows each policy's overall delta, its learn and holdout
+deltas, the simulated compaction count and the priced summary cost; the
+attribution block splits the residual by origin (main/subagent/fork) and names
+the modeled causes.
+
+```powershell
+dsh-unthrottle twin --since 2026-11-26
+dsh-unthrottle twin --sessions "$env:USERPROFILE\.dsh\sessions" --json
+dsh-unthrottle twin --until 2026-11-27T00:00:00Z --json
+dsh-unthrottle twin --weights meter.json --input-price 3 --percent-rate 0.08
+```
+
+Routes other than `anthropic` and pool members served by `anthropic` are not
+replayed. Eval sessions are skipped: a cwd below `C:\dsh-eval`, the old
+eval/bench cwds, and a header origin that names an eval. The frame decoder
+resynchronises at the next zstd magic after a corrupt frame (a skipped frame is
+counted) and treats only a failure at the end of the file as a torn tail.
+
+The log names a route, not its cache TTL, and it carries tokens, not content
+blocks: the Anthropic cache looks back at most 20 blocks before a breakpoint and
+writes only at the breakpoint
+(https://docs.claude.com/en/docs/build-with-claude/prompt-caching), so a
+breakpoint that lags the prompt cannot be modelled. The report therefore prints
+the residual per cause and origin instead of explaining it away. An uncalibrated
+run prints "not calibrated" and no recommendation.
 
 ## Renamed from dsh-abo-providers
 

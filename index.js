@@ -13,7 +13,7 @@ import { statusTool } from './lib/cockpit/tool.js'
 import { createClientReports } from './lib/cockpit/reports.js'
 import { createTurnLedger, turnsRoute } from './lib/cockpit/turns.js'
 import { createRoiLedger, roiPath } from './lib/cockpit/roi.js'
-import { listPrice } from './lib/cockpit/prices.js'
+import { listPrice, tokenClasses } from './lib/cockpit/prices.js'
 import { callsLeftOf, createPlanRateLearner, planRatePath } from './lib/plan-rate.js'
 import { conversationKey, createCacheBreakBook } from './lib/cache-breaks.js'
 import { SIGNIN_PROVIDERS, createSignIn, signInRoute } from './lib/cockpit/signin.js'
@@ -116,6 +116,8 @@ export const Config = z.object({
     .description('How Claude adaptive thinking blocks are returned: summarized (visible in UI) or omitted (encrypted signature only).'),
   claudeCacheTtl: z.union([z.const('auto'), z.const('5m'), z.const('1h')]).default('auto')
     .description('Claude prompt-cache lifetime: auto = 1 hour for conversation turns and 5 minutes for auxiliary requests, or a fixed 5m / 1h.'),
+  claudeMeterRouting: z.union([z.const('auto'), z.const('off')]).default('auto')
+    .description('Whether the learned plan meter steers the plan share, the calls-left count and pool parking (auto), or is only shown, with every routing figure on the API list price (off).'),
   planPrices: z.object({
     anthropic: z.number().default(0).description('Monthly price of the Claude plan in USD; 0 shows the API value without a ratio.'),
     xai: z.number().default(0).description('Monthly price of the Grok plan in USD.'),
@@ -260,6 +262,7 @@ export function credentialRecords(credentials) {
  * @property {Array<{ id: string, name?: string, members: string[], routing?: string, monthlyCapUsd?: number }>} [pools]
  * @property {'summarized'|'omitted'} [claudeThinkingDisplay]
  * @property {'auto'|'5m'|'1h'} [claudeCacheTtl]
+ * @property {'auto'|'off'} [claudeMeterRouting]
  * @property {Record<string, number>} [planPrices]
  * @property {'private'|'public'} [edition]
  * @property {string[]} [roiExtraProviders]
@@ -298,12 +301,14 @@ export async function apply(ctx, config = {}) {
   const usage = createUsageTracker()
   // What one percent of each plan window is worth in list-price dollars,
   // learned from consecutive readings and the calls in between.
-  const planRates = createPlanRateLearner({ path: planRatePath() })
+  const planRates = createPlanRateLearner({ path: planRatePath(), routing: config?.claudeMeterRouting === 'off' ? 'off' : 'auto' })
   void planRates.load()
   ctx.effect?.(() => () => { void planRates.flush() })
   // Which segment of a Claude request broke the prompt cache, per conversation.
   const cacheBreaks = createCacheBreakBook()
   const noteCacheReport = (/** @type {string} */ account, /** @type {any} */ report) => {
+    // Every report counts toward the write lifetimes, with or without a session.
+    cacheBreaks.noteWrites({ account, requested: report?.cacheTtl, model: report?.model, split: report?.writeSplit })
     const key = conversationKey(account, report)
     if (!key) return
     cacheBreaks.observe({
@@ -313,7 +318,8 @@ export async function apply(ctx, config = {}) {
       shape: report?.shape,
       usage: report?.usage,
       ttlMs: report?.cacheTtl === '1h' ? 60 * 60 * 1000 : 5 * 60 * 1000,
-      ...(Number.isFinite(report?.startedAt) ? { startedAt: report.startedAt } : {})
+      ...(Number.isFinite(report?.startedAt) ? { startedAt: report.startedAt } : {}),
+      ...(report?.writeSplit ? { writeSplit: report.writeSplit } : {})
     })
   }
   /** A new plan reading of an account also feeds the learned rate. */
@@ -359,7 +365,8 @@ export async function apply(ctx, config = {}) {
     if (usd === undefined) planRates.unpriced(account)
     // Background calls (titles, compaction) count toward the rate but not
     // toward the size of "a call" that calls-left is measured in.
-    else planRates.cost(account, usd, { background: typeof extra?.purpose === 'string' && extra.purpose !== '' })
+    // The token classes feed the meter calibration (lib/meter.js).
+    else planRates.cost(account, usd, { background: typeof extra?.purpose === 'string' && extra.purpose !== '', classes: tokenClasses(provider, model, used, extra || {}) })
   }
   ctx.effect?.(() => () => { void roi.flush() })
   // A provider JSON body above the 1 MiB cap is dropped; say so instead of
@@ -487,9 +494,18 @@ export async function apply(ctx, config = {}) {
       const account = memberAccount(served)
       const window = usage.get(account)?.windows?.[0]?.window
       if (!window) return {}
-      const extra = served.provider === 'anthropic' ? { cacheTtl: resolveCacheTtl(config?.claudeCacheTtl || 'auto', turn.purpose) } : {}
+      const extra = served.provider === 'anthropic'
+        ? {
+            cacheTtl: resolveCacheTtl(config?.claudeCacheTtl || 'auto', turn.purpose),
+            // The split the provider reported when it reported one; the asked TTL
+            // only prices a write whose real lifetime went unreported.
+            ...(turn.cacheWriteSplit ? { cacheWriteSplit: turn.cacheWriteSplit } : {})
+          }
+        : {}
       const usd = listPrice(served.provider, served.model, turn.usage, extra)
-      const share = usd === undefined ? undefined : planRates.shareOf(account, window, usd)
+      // The meter weighs the call's own token classes while it is in use.
+      const classes = tokenClasses(served.provider, served.model, turn.usage, extra)
+      const share = usd === undefined ? undefined : planRates.shareOf(account, window, usd, classes)
       return share === undefined ? {} : { planShare: { window, share } }
     } catch {
       return {}
@@ -823,6 +839,8 @@ planCallsLeft: (account) => {
     usage,
     planRates: (account) => planRates.estimate(account, usage.get(account)),
     cacheBreaks: cacheBreaks.recent(),
+    cacheTtl: cacheBreaks.ttlSummary(),
+    meterRouting: config?.claudeMeterRouting === 'off' ? 'off' : 'auto',
     latency: latency.summary(),
     accounts: liveAccounts,
     health: (provider) => healthOf(provider),

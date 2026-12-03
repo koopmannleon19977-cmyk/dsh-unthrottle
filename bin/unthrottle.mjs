@@ -8,6 +8,7 @@
  *   dsh-unthrottle status                  grants, expiry and blocks
  *   dsh-unthrottle login <provider>        sign in
  *   dsh-unthrottle providers [args]        registry, keys and pool status
+ *   dsh-unthrottle twin [flags]            replay the session logs under competing policies
  *   dsh-unthrottle smoke <provider> <model> [flags]
  */
 import { spawnSync } from 'node:child_process'
@@ -54,6 +55,7 @@ const COMMANDS = {
   usage: { script: 'login.mjs', args: ['usage'] },
   test: { script: 'login.mjs', args: ['test'] },
   providers: { script: 'providers.mjs', args: [] },
+  twin: { script: 'twin.mjs', args: [] },
   smoke: { script: 'smoke.mjs', args: [] }
 }
 
@@ -65,7 +67,7 @@ const COMMANDS = {
  * @returns {string}
  */
 export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
-  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'smoke']
+  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'twin', 'smoke']
   return [
     `usage: dsh-unthrottle <${commands.join(' | ')}> [arguments]`,
     '',
@@ -78,10 +80,11 @@ export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
     ...(claude ? ['  usage [provider]             plan windows from the last reading', '  ack <provider>               print the consumer-plan acknowledgement line (writes nothing)'] : []),
     '  test <provider>              live catalog of one provider',
     '  providers [args]             registry, key set/unset, list, pool (default: list)',
+    '  twin [flags]                 offline replay: which cache and compaction policy would have cost least',
     '  smoke <provider> <model> [flags]   live probe of one model',
     '',
     'Every subcommand forwards its arguments unchanged; run the script directly',
-    'for its full help: node bin/login.mjs, node bin/providers.mjs, node bin/smoke.mjs'
+    'for its full help: node bin/login.mjs, node bin/providers.mjs, node bin/twin.mjs, node bin/smoke.mjs'
   ].join('\n')
 }
 
