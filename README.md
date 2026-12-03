@@ -1,17 +1,14 @@
 # Unthrottle
 
-> **Public edition.** This build has no Claude subscription sign-in and sends no
-> Claude-Code identity. Use an Anthropic API key for Claude models; commands for
-> anthropic logins or probes do not apply here.
->
-> Install it with `dsh plugin --profile <profile> add dsh-unthrottle`.
+Unthrottle turns the subscription plans and API keys you already pay for into
+native routes for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness),
+with a `pool` route that fails over to the next model when one is rate limited,
+out of quota or down.
 
-> Formerly `dsh-abo-providers`. Since 0.9.0 the package is `dsh-unthrottle`, the plugin entry id is `unthrottle` and grants live under `unthrottle/<provider>`. The first start moves `abo-providers/<provider>` grant records to `unthrottle/<provider>` and removes the old copies; `abo-providers-pool.json` and `abo-providers-client.json` stay where they are and are read only as a fallback until the new name exists. `node bin/login.mjs migrate` moves the records too with DSH closed.
-
-Subscription-plan LLM providers for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 SuperGrok / X Premium and Google Antigravity become ordinary DSH
 model routes, paid for by the plan you already have, without an API key and
-without a second subscription client per account.
+without a second subscription client per account. API keys, coding plans and
+local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: provider tiles, a test pool failing over from a rate-limited member, and the list-price value card](docs/cockpit.png)
 
@@ -21,20 +18,11 @@ route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
 adds the Claude subscription route and documents its live checks.
 
-How the pieces fit: every grant is one record in the harness credential store,
-refreshed under the store's cross-process lock, and the CLI writes through the
-same lock. The provider hub is the declarative registry plus four protocol
-families (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`)
-and an OAuth-preset layer that carries the subscription routes themselves. A
-preset with `transport: subscription` reuses the provider modules (`anthropic`,
-`xai`, `openai`, `antigravity`), so the Cloud Code envelope and the ChatGPT-plan
-preview contract stay with the code that implements them; `routes: legacy`
-keeps the direct subscription routes as an escape hatch. API keys come from the
-harness credential store (then the environment), routes appear and disappear
-live, coding plans and local servers ship as descriptors, and the `pool` route
-fails over between members when one is rate limited, out of quota or down.
-21 descriptors ship, including two uncensored BYOK routes (`yeta`,
-`abliteratedllm`). The Anthropic route takes an API key.
+> **Public edition.** This build has no Claude subscription sign-in and sends no
+> Claude-Code identity. Use an Anthropic API key for Claude models; commands for
+> anthropic logins or probes do not apply here.
+>
+> Install it with `dsh plugin --profile <profile> add dsh-unthrottle`.
 
 ## Quickstart
 
@@ -664,6 +652,21 @@ metadata). `routes: legacy` is the escape hatch if the direct registration path
 is needed.
 ## Architecture
 
+How the pieces fit: every grant is one record in the harness credential store,
+refreshed under the store's cross-process lock, and the CLI writes through the
+same lock. The provider hub is the declarative registry plus four protocol
+families (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`)
+and an OAuth-preset layer that carries the subscription routes themselves. A
+preset with `transport: subscription` reuses the provider modules (`anthropic`,
+`xai`, `openai`, `antigravity`), so the Cloud Code envelope and the ChatGPT-plan
+preview contract stay with the code that implements them; `routes: legacy`
+keeps the direct subscription routes as an escape hatch. API keys come from the
+harness credential store (then the environment), routes appear and disappear
+live, coding plans and local servers ship as descriptors, and the `pool` route
+fails over between members when one is rate limited, out of quota or down.
+21 descriptors ship, including two uncensored BYOK routes (`yeta`,
+`abliteratedllm`). The Anthropic route takes an API key.
+
 ```
 index.js                      Config schema, record backend over ctx.credentials, migration, hub/legacy route registration, selfcheck
 lib/adapter.js                LlmAdapter factory, retryPolicy, per-route image limits and hydration, 401 retry, TOS block, cache TTL, rate-limit warning
@@ -887,6 +890,10 @@ All of this goes through `POST /api/unthrottle/provider`, an owner-only route. A
 key never comes back in an answer, a log line or the status snapshot; upstream
 error text has the key cut out by value before it is shortened. The agent tool
 cannot store, remove or approve anything.
+
+## Renamed from dsh-abo-providers
+
+Unthrottle was published as `dsh-abo-providers` before 0.9.0. Since 0.9.0 the package is `dsh-unthrottle`, the plugin entry id is `unthrottle` and grants live under `unthrottle/<provider>`. The first start moves `abo-providers/<provider>` grant records to `unthrottle/<provider>` and removes the old copies; `abo-providers-pool.json` and `abo-providers-client.json` stay where they are and are read only as a fallback until the new name exists. `node bin/login.mjs migrate` moves the records too with DSH closed.
 
 ## License
 
