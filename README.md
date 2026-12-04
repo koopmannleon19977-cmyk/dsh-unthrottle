@@ -12,7 +12,7 @@ local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
-Status: `1.7.1`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.8.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -1003,6 +1003,244 @@ writes only at the breakpoint
 breakpoint that lags the prompt cannot be modelled. The report therefore prints
 the residual per cause and origin instead of explaining it away. An uncalibrated
 run prints "not calibrated" and no recommendation.
+
+## Continuation bench proof
+
+This section measures one narrow thing: what a gateway does when a provider
+stream is cut after output has already reached the harness. A plain retry would
+show part of an answer twice, and a text-only continuation cannot handle a cut
+inside thinking or a tool call. The bench starts loopback fake providers that
+speak the real Anthropic Messages and OpenAI chat-completions SSE formats and
+cuts their socket at seven points: before the first byte, in thinking, in text,
+in tool-call JSON, after a whole tool call, in the second tool call, and twice
+in a row. It runs four member pairs across the two protocols and three arms on
+the same seeded scenario: `unthrottle` with the pool continuation,
+`plain-failover` with `pool.continuation: false`, and a `text-only` emulation.
+The claim under test is that unthrottle can continue a turn after output
+started even when the cut hit thinking or a tool call, across providers. The
+bench makes that claim countable.
+
+The measured run uses 20 seeds per cut point and member pair: 560 scenarios and
+1680 arm runs (560 per arm). Every run is compared with the reference answer.
+
+| Arm | Runs | Completed | Lost | Duplicated chars | Missing chars | Tool calls shown | Deferred calls | Half calls | Reasoning leaks |
+|---|---|---|---|---|---|---|---|---|---|
+| unthrottle | 560 | 560 | 0 | 0 | 0 | 1080/1120 | 40 | 0 | 0 |
+| plain failover | 560 | 80 | 480 | 0 | 26503 | 280/1120 | 0 | 280 | 0 |
+| text-only | 560 | 240 | 320 | 0 | 10240 | 600/1120 | 0 | 280 | 0 |
+
+Completed runs per cut point, side by side:
+
+| Cut point | unthrottle | plain failover | text-only |
+|---|---|---|---|
+| before-first-byte | 80/80 (100%) | 80/80 (100%) | 80/80 (100%) |
+| mid-thinking | 80/80 (100%) | 0/80 (0%) | 0/80 (0%) |
+| mid-text | 80/80 (100%) | 0/80 (0%) | 80/80 (100%) |
+| mid-tool-json | 80/80 (100%) | 0/80 (0%) | 0/80 (0%) |
+| after-tool-call | 80/80 (100%) | 0/80 (0%) | 0/80 (0%) |
+| mid-second-tool | 80/80 (100%) | 0/80 (0%) | 0/80 (0%) |
+| two-cuts | 80/80 (100%) | 0/80 (0%) | 80/80 (100%) |
+
+Reproduce it with:
+
+```powershell
+dsh-unthrottle bench continuation --seeds 20 --json bench.json
+```
+
+`--seeds` varies the cut position, the chunk sizes and how much of the visible
+tail the next member repeats. A fixed seed produces the same markdown and the
+same JSON. The JSON keeps every scenario result; the markdown prints one table
+per arm and cut point.
+
+### Demo: a cut inside a tool-call JSON
+
+The demo replays one cross-provider case: an Anthropic Messages member is cut
+while streaming the first tool call's JSON, and an OpenAI chat member continues
+the answer. The continuing member repeats 18 characters of the shown text, and
+the seam trim removes the repeat before both calls are emitted whole.
+
+```powershell
+dsh-unthrottle bench continuation --demo
+```
+
+The public build ships the same command. From this repository, after a public
+build, the built copy can be checked with:
+
+```powershell
+node dist/public/bin/bench.mjs continuation --demo
+```
+
+<!-- demo:start -->
+```text
+continuation bench demo: cut mid-tool-json, pair anthropic-messages -> openai-chat, seed 0
+reference: thinking (59 chars), text (128 chars), 2 tool calls
+
+member 1  alpha  anthropic-messages
+  request    fresh request
+  thinking   "[alpha] I need to check the current heading before I edit anything." (67 chars)
+  text       "I inspected the notes file and found the stale heading. I will rewrite that heading now and keep the rest of the file unchanged." (128 chars)
+  tools      none completed
+  cut        inside the JSON of tool call 1: socket destroyed, no terminal event
+
+member 2  beta  openai-chat
+  request    continuation of 128 shown characters: "I inspected the notes file and found the stale heading. I will rewrite that heading now and keep the rest of the file unchanged."
+  thinking   "[beta] I need to check the current heading before I edit anything." (66 chars, dropped by the pool: a continuation's reasoning is not replayed)
+  text       "he file unchanged." (18 chars; 18 repeated at the seam)
+  tools      read_file, write_file (2/2 whole)
+  cut        none: the member finished
+
+result     completed (finish tool-calls)
+answer     "I inspected the notes file and found the stale heading. I will rewrite that heading now and keep the rest of the file unchanged." (128 chars)
+checks     tool calls 2/2 whole, 0 duplicate, 0 deferred, 0 half; +0 duplicated, 0 missing; reasoning leak: no
+```
+<!-- demo:end -->
+
+### What this does and does not show
+
+- The fakes are loopback HTTP servers that speak the real wire formats. The hub
+  adapter, the failover pool and both protocol parsers are the shipped code, so
+  the chunks the harness sees come from the production path.
+- The continuing fake is a cooperative model: it reads the partial assistant
+  answer and the continue note, goes on from the cut, and sometimes repeats an
+  overlap or restarts earlier. The bench therefore measures unthrottle's
+  mechanics, not how well a real model continues.
+- The text-only arm is an emulation of gateways that continue plain text only,
+  not a measurement of those products. dario refuses a cut inside `tool_use` or
+  `tool_calls` ([dario PR #1286](https://github.com/askalf/dario/pull/1286));
+  LiteLLM documents a mid-stream fallback continuation for text
+  ([LiteLLM docs](https://docs.litellm.ai/docs/)); both pages were checked
+  2026-12-03.
+- A cut in the second tool call defers the cut call by design: tool calls reach
+  the harness only whole, so the completed call ends the step and the model
+  re-issues the rest in the next step. The totals count that call as deferred,
+  not as broken integrity.
+
+## Serve
+
+`unthrottle serve` puts the hub routes and pools behind loopback endpoints in
+the Anthropic Messages, OpenAI chat-completions and OpenAI Responses formats,
+so a local client gets failover and mid-stream continuation without knowing
+about any of them. It binds `127.0.0.1` by default, generates a local serve key
+on first start under `$DSH_HOME` beside the plugin's other files and prints that
+key once.
+
+```powershell
+node bin/serve.mjs --port 8787
+```
+
+Pass the printed key as `Authorization: Bearer <key>` or `x-api-key: <key>`.
+`node bin/serve.mjs --print-config <client>` prints a ready-to-paste recipe for
+one client with the real port and a key placeholder; `--show-key` replaces the
+placeholder with the stored key (creating it if this is the first use). The
+known client ids are `claude-code`, `codex`, `kimi-code`, `opencode`, `cline`,
+`roo`, `continue` and `aider`.
+
+### Client recipes
+
+Claude Code (Messages):
+
+```powershell
+$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8787'
+$env:ANTHROPIC_AUTH_TOKEN = '<the serve key>'
+$env:ANTHROPIC_MODEL = 'pool/auto'
+```
+
+Codex CLI (Responses; `~/.codex/config.toml`):
+
+```toml
+model_provider = "unthrottle"
+model = "pool/auto"
+
+[model_providers.unthrottle]
+name = "unthrottle"
+base_url = "http://127.0.0.1:8787/v1"
+wire_api = "responses"
+http_headers = { Authorization = "Bearer <the serve key>" }
+```
+
+Kimi Code (Messages; `~/.kimi-code/config.toml`):
+
+```toml
+[providers.unthrottle]
+type = "anthropic"
+base_url = "http://127.0.0.1:8787"
+api_key = "<the serve key>"
+```
+
+opencode (`opencode.jsonc`, chat-completions):
+
+```json
+{
+  "provider": {
+    "unthrottle": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "<the serve key>" },
+      "models": { "pool/auto": { "name": "pool/auto" } }
+    }
+  }
+}
+```
+
+Cline has a CLI for its OpenAI-compatible provider:
+
+```powershell
+cline auth -p openai -k '<the serve key>' -b http://127.0.0.1:8787/v1 -m pool/auto
+```
+
+Roo Code, Continue and Aider all speak the same OpenAI-compatible API:
+
+```yaml
+# Continue ~/.continue/config.yaml
+models:
+  - name: unthrottle
+    provider: openai
+    model: pool/auto
+    apiBase: http://127.0.0.1:8787/v1
+    apiKey: <the serve key>
+```
+
+```powershell
+# Aider
+$env:OPENAI_API_BASE = 'http://127.0.0.1:8787/v1'
+$env:OPENAI_API_KEY = '<the serve key>'
+aider --model openai/pool/auto
+```
+
+Roo Code uses its "OpenAI Compatible" provider with base URL
+`http://127.0.0.1:8787/v1`, the serve key and model `pool/auto`.
+
+### Endpoints
+
+`POST /v1/messages` (also with `?beta=true`, stream and non-stream),
+`POST /v1/messages/count_tokens` (a character-based estimate),
+`POST /v1/chat/completions` (stream and non-stream), `POST /v1/responses`
+(stream and non-stream, the format Codex needs), `GET /v1/models` and
+`HEAD /api/hello`. A model with a `provider/` prefix selects that hub route
+(for example `deepseek/deepseek-chat` or `pool/auto`); a bare model name uses
+the `--pool` default, which is `pool/auto`. `node bin/serve.mjs --rotate-key`
+generates a new key and prints it. The server runs the same `HubAdapter` and
+pool as the plugin, so a provider stream that is cut after output continues on
+the next member exactly as in DSH.
+
+The Responses stream follows the strict lifecycle a Codex client expects:
+`response.created`, `response.in_progress`, then `response.output_item.added`
+and the matching content, text, function-call or reasoning events, each item
+closed with `*.done` plus `response.output_item.done`, and finally
+`response.completed` with the full response object and usage. A failure after
+the first byte is `response.failed`, never a truncated frame.
+
+### Known limits
+
+- `tool_choice` and `metadata` are decoded for compatibility but not forwarded:
+  a tool choice constrains the client, not the upstream member.
+- `store` and `previous_response_id` keep no server-side state. `store` is
+  accepted and ignored; `previous_response_id` is a 400, so send the full input
+  on every request.
+- Provider thinking signatures are not relayed: a `thinking` or `reasoning`
+  block is history only, and the server does not emit Anthropic
+  `signature_delta`, so signed thinking cannot be replayed through it.
+- The server is loopback only. `--allow-remote` exists for a deliberate
+  non-loopback bind and is not advertised here.
 
 ## Renamed from dsh-abo-providers
 

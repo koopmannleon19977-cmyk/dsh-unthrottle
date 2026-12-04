@@ -9,6 +9,8 @@
  *   dsh-unthrottle login <provider>        sign in
  *   dsh-unthrottle providers [args]        registry, keys and pool status
  *   dsh-unthrottle twin [flags]            replay the session logs under competing policies
+ *   dsh-unthrottle bench continuation [flags]  measure mid-stream continuation offline
+ *   dsh-unthrottle serve [flags]           loopback endpoints in front of the hub and pools
  *   dsh-unthrottle smoke <provider> <model> [flags]
  */
 import { spawnSync } from 'node:child_process'
@@ -56,6 +58,8 @@ const COMMANDS = {
   test: { script: 'login.mjs', args: ['test'] },
   providers: { script: 'providers.mjs', args: [] },
   twin: { script: 'twin.mjs', args: [] },
+  bench: { script: 'bench.mjs', args: [] },
+  serve: { script: 'serve.mjs', args: [] },
   smoke: { script: 'smoke.mjs', args: [] }
 }
 
@@ -67,7 +71,7 @@ const COMMANDS = {
  * @returns {string}
  */
 export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
-  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'twin', 'smoke']
+  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'twin', 'bench', 'serve', 'smoke']
   return [
     `usage: dsh-unthrottle <${commands.join(' | ')}> [arguments]`,
     '',
@@ -81,6 +85,8 @@ export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
     '  test <provider>              live catalog of one provider',
     '  providers [args]             registry, key set/unset, list, pool (default: list)',
     '  twin [flags]                 offline replay: which cache and compaction policy would have cost least',
+    '  bench continuation [flags]   offline bench: fake providers cut the stream, three arms measure the turn',
+    '  serve [flags]                loopback Messages/Chat endpoints in front of the hub and pools',
     '  smoke <provider> <model> [flags]   live probe of one model',
     '',
     'Every subcommand forwards its arguments unchanged; run the script directly',
