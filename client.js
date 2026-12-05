@@ -169,6 +169,7 @@ window.__ModuleLoader__.load({
       forecastFull: 'voll in ~{n} min',
       rateLine: '1 % ≈ {n} Listenpreis',
       turnPlanShare: 'Plan ≈ {n}',
+      turnBudget: 'Budget {n}',
       breakLast: 'Letzter Cache-Bruch',
       ttlHonored: 'Cache-Writes als 1 h: {n} %',
       ttlNotHonored: '1 h angefordert, als 5 min geschrieben',
@@ -196,6 +197,7 @@ window.__ModuleLoader__.load({
       break_lookback: 'Cache-Lookback überschritten (>20 Blöcke)',
       decimalSep: ',',
       turnPlanShareHint: 'Anteil am Plan-Fenster, den die Aufrufe dieser Runde verbraucht haben, geschätzt aus dem gelernten Kurs.',
+      turnBudgetHint: 'So viel ihres Plan-Budgets hat diese Session oder dieser Aufrufzweck im Fenster schon verbraucht.',
       callsLeft: '≈ {n} Aufrufe übrig',
       rateLearning: 'Kurs wird gelernt ({n} % beobachtet)',
       rateLearningHint: 'Unthrottle lernt aus aufeinanderfolgenden Plan-Ständen und dem Listenpreis der Aufrufe dazwischen, was 1 % dieses Fensters wert ist. Ab 3 % beobachteter Nutzung erscheint der Kurs.',
@@ -204,6 +206,9 @@ window.__ModuleLoader__.load({
       meterPercent: '1 % ≈ {n} Lese-Tokens',
       meterLearning: 'Messung lernt ({n})',
       meterHint: 'Was der Plan je Token-Klasse rechnet, relativ zum Listenpreis: 1,0 = wie Listenpreis. 1 % des Fensters kauft so viele Cache-Lese-Tokens. Solange die Messung lernt oder außerhalb der Stichprobe schlechter rät als der Listenpreis, rechnet Unthrottle mit dem Listenpreis.',
+      ledgerTitle: 'Plan-Verbrauch',
+      ledgerBooked: 'Anteil am laufenden Fenster · Aufrufe der letzten 7 Tage',
+      ledgerUnattributed: 'nicht zugeordnet: {n}',
       roiTitle: 'Wert zum API-Listenpreis',
       roiPrices: 'Preise Stand',
       roiCalls: 'Aufrufe',
@@ -364,6 +369,7 @@ window.__ModuleLoader__.load({
       forecastFull: 'full in ~{n} min',
       rateLine: '1 % ≈ {n} list price',
       turnPlanShare: 'plan ≈ {n}',
+      turnBudget: 'budget {n}',
       breakLast: 'Last cache break',
       ttlHonored: '1h cache writes: {n} %',
       ttlNotHonored: '1h requested, written as 5 min',
@@ -391,6 +397,7 @@ window.__ModuleLoader__.load({
       break_lookback: 'cache lookback exceeded (>20 blocks)',
       decimalSep: '.',
       turnPlanShareHint: 'Share of the plan window the calls of this turn used, estimated from the learned rate.',
+      turnBudgetHint: 'How much of its plan budget this session or call purpose has used in the window.',
       callsLeft: '≈ {n} calls left',
       rateLearning: 'Rate being learned ({n} % observed)',
       rateLearningHint: 'Unthrottle learns what 1 % of this window is worth from consecutive plan readings and the list price of the calls in between. The rate shows once 3 % of use has been observed.',
@@ -399,6 +406,9 @@ window.__ModuleLoader__.load({
       meterPercent: '1 % ≈ {n} reads',
       meterLearning: 'meter learning ({n})',
       meterHint: 'What the plan meters per token class, relative to the API list price: 1.0 = like the list price. One percent of the window buys this many cache-read tokens. While the meter is learning, or predicts worse out of sample than the list price, Unthrottle weighs by list price.',
+      ledgerTitle: 'Plan usage',
+      ledgerBooked: 'share of the current window · calls of the last 7 days',
+      ledgerUnattributed: 'unattributed: {n}',
       roiTitle: 'Value at API list prices',
       roiPrices: 'prices as of',
       roiCalls: 'calls',
@@ -692,7 +702,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.8.0'
+    const VERSION = '1.13.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -1528,6 +1538,31 @@ window.__ModuleLoader__.load({
           latencyLine(row.provider))))
     }
 
+    // lib/cockpit/ui/ledger-card.js
+    /** @param {{ ledger?: any, t: (key: string) => string }} props */
+    function LedgerCard({ ledger, t }) {
+      if (!ledger || !Array.isArray(ledger.clients) || ledger.clients.length === 0) return null
+      const pct = value => (Math.round(value * 1000) / 10) + ' %'
+      const shareText = row => {
+        const windows = Object.entries(row.share || {})
+          .filter(([, value]) => typeof value === 'number' && value > 0)
+          .map(([window, value]) => window + ' ' + pct(value))
+        return windows.length ? windows.join(' · ') : '—'
+      }
+      return h('div', { className: 'ut-section ut-ledger' },
+        h('div', { className: 'ut-row' },
+          h('span', { className: 'ut-title' }, t('ledgerTitle')),
+          h('span', { className: 'ut-sub' }, t('ledgerBooked'))),
+        ...ledger.clients.slice(0, 5).map(row => h('div', { className: 'ut-row', key: row.key },
+          h('span', { className: 'ut-meta ut-roi-name' }, row.key),
+          h('span', { className: 'ut-meta' }, String(row.calls) + ' ' + t('calls')),
+          h('span', { className: 'ut-sub' }, shareText(row)))),
+        typeof ledger.unattributed?.total === 'number' && ledger.unattributed.total > 0
+          ? h('div', { className: 'ut-row' },
+            h('span', { className: 'ut-warn' }, fill(t('ledgerUnattributed'), pct(ledger.unattributed.total))))
+          : null)
+    }
+
     // lib/cockpit/ui/cockpit.js
     /** The cockpit: one card per provider, the pool chain and the plan windows. */
     function Cockpit(props) {
@@ -1600,7 +1635,8 @@ window.__ModuleLoader__.load({
         (status.quota || []).length
           ? h('div', { className: 'ut-root' }, ...status.quota.map(entry => h(QuotaCard, { key: entry.provider, entry, t })))
           : h('div', { className: 'ut-section' }, h('span', { className: 'ut-none' }, t('noQuota'))),
-        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, cacheTtl: status.cacheTtl, secondBreakpoint: status.secondBreakpoint, t }))
+        h(RoiCard, { roi: status.roi, latency: status.latency, cacheBreaks: status.cacheBreaks, cacheTtl: status.cacheTtl, secondBreakpoint: status.secondBreakpoint, t }),
+        h(LedgerCard, { ledger: status.ledger, t }))
     }
 
     // lib/cockpit/ui/serving.js
@@ -1879,13 +1915,19 @@ window.__ModuleLoader__.load({
       const shareTag = shown
         ? h(Tag, { tone: 'idle', title: t('turnPlanShareHint') }, fill(t('turnPlanShare'), `${(shown.share * 100).toFixed(1)} % ${shown.window}`))
         : null
-      if (record.provider !== 'pool' && !failovers.length) return shareTag ? h('div', { className: 'ut-turn' }, shareTag) : null
+      // A budget warning of the member that answered: how much of it is used.
+      const warn = record.budgetWarn
+      const budgetTag = warn && typeof warn.used === 'number' && typeof warn.window === 'string'
+        ? h(Tag, { tone: 'warn', title: t('turnBudgetHint') }, fill(t('turnBudget'), `${Math.round(warn.used * 100)} % ${warn.window}`))
+        : null
+      if (record.provider !== 'pool' && !failovers.length) return shareTag || budgetTag ? h('div', { className: 'ut-turn' }, shareTag, budgetTag) : null
       const served = record.servedBy || ''
       const skipped = failovers.map(entry => `${entry.from}${entry.code ? ` (${entry.code})` : ''}`).join(', ')
       return h('div', { className: 'ut-turn', title: skipped ? `${t('turnSkipped')} ${skipped}` : undefined },
         h(Tag, { tone: record.ok ? 'ok' : 'bad' }, served ? `${t('turnVia')} ${served}` : t('turnFailed')),
         failovers.length ? h(Tag, { tone: 'warn' }, `${t('turnFallback')} ${failovers.length}×`) : null,
-        shareTag)
+        shareTag,
+        budgetTag)
     }
 
     // lib/cockpit/ui/page-head.js

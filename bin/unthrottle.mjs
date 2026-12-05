@@ -10,6 +10,7 @@
  *   dsh-unthrottle providers [args]        registry, keys and pool status
  *   dsh-unthrottle twin [flags]            replay the session logs under competing policies
  *   dsh-unthrottle bench continuation [flags]  measure mid-stream continuation offline
+ *   dsh-unthrottle conformance <--self | --proxy | --check>  check the continuation contract
  *   dsh-unthrottle serve [flags]           loopback endpoints in front of the hub and pools
  *   dsh-unthrottle smoke <provider> <model> [flags]
  */
@@ -59,6 +60,7 @@ const COMMANDS = {
   providers: { script: 'providers.mjs', args: [] },
   twin: { script: 'twin.mjs', args: [] },
   bench: { script: 'bench.mjs', args: [] },
+  conformance: { script: 'conformance.mjs', args: [] },
   serve: { script: 'serve.mjs', args: [] },
   smoke: { script: 'smoke.mjs', args: [] }
 }
@@ -71,7 +73,7 @@ const COMMANDS = {
  * @returns {string}
  */
 export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
-  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'twin', 'bench', 'serve', 'smoke']
+  const commands = ['status', 'login', 'accounts', 'switch', 'doctor', 'migrate', ...(claude ? ['usage', 'ack'] : []), 'test', 'providers', 'twin', 'bench', 'conformance', 'serve', 'smoke']
   return [
     `usage: dsh-unthrottle <${commands.join(' | ')}> [arguments]`,
     '',
@@ -86,6 +88,7 @@ export function usageText(claude = Boolean(CLAUDE.CLIENT_ID)) {
     '  providers [args]             registry, key set/unset, list, pool (default: list)',
     '  twin [flags]                 offline replay: which cache and compaction policy would have cost least',
     '  bench continuation [flags]   offline bench: fake providers cut the stream, three arms measure the turn',
+    '  conformance <--self | --proxy | --check>   continuation contract: invariants on the bench, a cutting proxy, a recorded stream',
     '  serve [flags]                loopback Messages/Chat endpoints in front of the hub and pools',
     '  smoke <provider> <model> [flags]   live probe of one model',
     '',

@@ -26,7 +26,25 @@ Harness-Routen.
    Restaufrufen rückt ein Mitglied nach hinten. Bricht eine Antwort ab, nachdem
    sie begonnen hat, geht es weiter: vollständige Tool-Calls beenden den Schritt,
    sonst setzt das nächste bereite Mitglied den gezeigten Text fort
-   (`pool.continuation`).
+   (`pool.continuation`). `pool.rescue` grenzt das ein (`tools`: nur ein
+   Abbruch mitten im JSON eines Tool-Calls; `metered`: nur wenn das erneute
+   Senden des Prompts höchstens `pool.rescueBudgetShare` des Fensters beim
+   nächsten Mitglied kostet). Bevor ein Mitglied gefragt wird, bepreist der
+   Fit-Check (`claudeFitCheck`), was sein Prompt mindestens von den
+   Plan-Fenstern des Mitglieds kostet; `enforce` überspringt ein Mitglied ohne
+   Platz. Bricht der Strom mitten im JSON eines einzelnen offenen Tool-Calls
+   ab, wird der Call vervollständigt (`pool.halfJson`, standardmäßig nur für
+   Lese-Tools): geschlossen, wenn die Argumente schon zum Schema passen, sonst
+   vom nächsten Mitglied in einer kurzen Anfrage neu erzeugt, die jedes
+   vollständige Feld behalten muss; erst dann endet der Schritt mit dem
+   ganzen Call. Ein Turn hält fest, was eine Rettung gekostet hat, und jeder
+   gescheiterte Versuch, der Kontingent verbraucht hat, ist eine eigene
+   Ledger-Zeile. Von einem Anbieter (bei Anthropic: von einem Konto)
+   signiertes Thinking schickt die Failover-Reihe zuerst zu den Mitgliedern,
+   die es wiederverwenden können (`reasoningDrop` markiert einen
+   Turn ohne es), und in einer Tool-Schleife bleibt die Sitzung beim Mitglied
+   mit warmem Cache, auch wenn dessen Plan fast verbraucht ist
+   (`pool.cacheSafe`).
 5. Aus den Plan-Headern und dem Listenpreis jedes Aufrufs lernt Unthrottle, was
    ein Prozent eines Plan-Fensters wert ist; eine Anfrage, deren Prompt-Cache
    verfehlt wird, nennt den Abschnitt, der sich seit der vorigen geändert hat
@@ -94,6 +112,7 @@ eingehängt sind, und rendert hinter einem Absturzschutz.
 | `$DSH_HOME/unthrottle-pool.json` | bedienendes Mitglied und letzte Ausweichversuche je Pool |
 | `$DSH_HOME/unthrottle-plan-rates.json` | je Konto und Plan-Fenster: Zeitpunkt, Wachstum des Fensters und Listenpreis-Dollar je Intervall, Format 1 (14 Tage) |
 | `$DSH_HOME/unthrottle-plan-features.json` | je Konto und Plan-Fenster: die Token-Klassen-Summen je Intervall zum Listen-Eingabepreis und zu den Listenpreisen der Klassen, dazu der Eingabepreis der dominierenden Familie, über den Zeitpunkt mit den Kursen verknüpft (14 Tage) |
+| `$DSH_HOME/unthrottle-ledger.json` | eine Zeile je Aufruf über die Routen dieses Plugins: Konto, Modell, Client, Session- und Zweck-ID, Token-Klassen, Listenpreis-Wert und Fenster-Anteile, dazu die Abgleich-Zeilen (Wachstum laut Header gegen gebuchte Anteile) und je Konto-Fenster die letzte Ablesung und der letzte Reset; kein Prompt- oder Antworttext (30 Tage, höchstens 5.000 Zeilen) |
 | `$DSH_HOME/unthrottle-client.json` | Slot-Meldungen der Seite (IDs, Theme-Hinweis, kein Text) |
 | `$DSH_HOME/.credentials.yaml` | Grants (`unthrottle/<provider>`) und BYOK-Key-Refs |
 

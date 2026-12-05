@@ -11,13 +11,17 @@
  */
 
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { BUILD_EDITION } from '../lib/edition.js'
 import { createKeySource } from '../lib/hub/keys.js'
 import { loadRegistry } from '../lib/hub/registry.js'
 import { KEY_PLACEHOLDER, clientIds, printClientConfig, resolveClient } from '../lib/serve/clients.js'
 import { buildServeHub } from '../lib/serve/hub.js'
+import { createUsageTracker } from '../lib/cockpit/live.js'
+import { createPlanRateLearner, planRatePath } from '../lib/plan-rate.js'
+import { createLedger, ledgerPath } from '../lib/ledger.js'
+import { bookUsage } from '../lib/booking.js'
 import { ensureServeKey, serveKeyPath } from '../lib/serve/key.js'
 import { DEFAULT_PING_MS, DEFAULT_PORT, assertBindHost, createServeServer } from '../lib/serve/server.js'
 import { isEntryPoint } from './entry-point.mjs'
@@ -53,6 +57,51 @@ export function openCredentials(open = openStore) {
   } catch {
     return { keys: createKeySource() }
   }
+}
+
+/**
+ * The meter objects the serve process books into. The plugin path builds the
+ * same objects in index.js; the standalone CLI cannot read the profile row, so
+ * it creates them here with the same files.
+ * @param {{ home?: string }} [options]
+ */
+export function createServeMeter(options = {}) {
+  const planRates = createPlanRateLearner({ path: planRatePath(options.home) })
+  const ledger = createLedger({ path: ledgerPath(options.home) })
+  const usage = createUsageTracker()
+  void planRates.load()
+  void ledger.load()
+  const onRateLimit = (provider, headers) => {
+    if (!usage.record(provider, headers)) return
+    planRates.reading(provider, usage.get(provider))
+    ledger.reading(provider, usage.get(provider))
+  }
+  // The hub calls this inside its own statistics guard, and bookUsage
+  // swallows a ledger failure itself.
+  const onUsage = (provider, model, used, extra) => {
+    bookUsage({ provider, model, used, extra: extra || {}, ledger, planRates, usage })
+  }
+  const flush = async () => {
+    await Promise.all([planRates.flush(), ledger.flush()])
+  }
+  return { planRates, ledger, usage, onUsage, onRateLimit, flush }
+}
+
+/**
+ * Stop the server on a signal: write what the meter holds, close, exit 0. A
+ * failed write only loses this process's last entries.
+ * @param {{ close: () => Promise<void> }} serve
+ * @param {{ flush: () => Promise<void> }|undefined} meter
+ * @param {(code: number) => void} [exit]
+ */
+export async function shutdown(serve, meter, exit = (code) => process.exit(code)) {
+  try {
+    await meter?.flush()
+  } catch {
+    // best effort
+  }
+  await serve.close()
+  exit(0)
 }
 
 /** @returns {string} */
@@ -206,10 +255,13 @@ export async function main(argv, io = console, deps = {}) {
     io.log(`serve: using the stored key in ${ensured.path} (run with --rotate-key to replace it)`)
   }
   if (options.rotateKey) return 0
+  // The meter files live beside the serve key, in the DSH home.
+  const meter = createServeMeter({ home: dirname(keyFile) })
+  const hooks = { onUsage: meter.onUsage, onRateLimit: meter.onRateLimit }
   let built
   try {
     if (typeof deps.buildHub === 'function') {
-      built = await deps.buildHub(options)
+      built = await deps.buildHub({ ...options, hooks })
     } else {
       const registry = await (deps.loadRegistry || loadRegistry)({ overrides: [userDescriptorDir()] })
       for (const issue of registry.errors) io.error(`serve: ${issue.message}`)
@@ -218,7 +270,8 @@ export async function main(argv, io = console, deps = {}) {
         descriptors: registry.descriptors,
         edition: BUILD_EDITION,
         keys: credentials.keys,
-        ...(credentials.store ? { store: credentials.store } : {})
+        ...(credentials.store ? { store: credentials.store } : {}),
+        hooks
       })
     }
   } catch (error) {
@@ -249,9 +302,7 @@ export async function main(argv, io = console, deps = {}) {
     return 1
   }
   for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, () => {
-      void serve.close().then(() => process.exit(0))
-    })
+    process.on(signal, () => { void shutdown(serve, meter) })
   }
   return 0
 }

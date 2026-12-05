@@ -12,7 +12,7 @@ local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
-Status: `1.8.0`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.13.0`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -103,6 +103,78 @@ adds the Claude subscription route and documents its live checks.
   average of recent conversation calls (titles and compaction count toward the
   rate, not toward the size), and a reading older than 30 minutes no longer
   parks a plan.
+- **Plan ledger.** Every call this plugin's own routes serve becomes one row in
+  `$DSH_HOME/unthrottle-ledger.json`: account, model, client (`dsh`, or
+  `serve:messages`, `serve:openai`, `serve:responses` for [Serve](#serve)),
+  session and purpose ids, the five token-class counts, the list-price value and,
+  once the plan rate is learned, the call's share of every window the plan
+  reports. No prompt, answer or tool argument is stored; rows are kept 30 days,
+  at most 5,000. The plan headers stay the reference: between two readings the
+  ledger compares a window's growth with the shares it booked and records the
+  difference as unattributed (another client on the account, a call this process
+  did not see, or a rate that is off); a reset is no growth, and the last
+  reading and reset per window survive a restart. A pool member on another
+  plugin's route (the harness's own DeepSeek route) is counted there and has no
+  row. The cockpit card "Plan usage" lists the clients with their calls of the
+  last seven days and their share of each current window, plus the
+  unattributed share, and `unthrottle_status` prints "ledger: 5h 3%, 7d 0.4%
+  booked (dsh 2%, serve:openai 1%; unattributed 0.5%)".
+- **Agent budgets.** `budgets` gives a session, a call purpose or every session a
+  share of a plan window (see [Configuration](#configuration)). From 80 % of it
+  the turn tag shows "Budget 85 % 5h"; a spent `block` budget takes that account
+  out of the pool walk, so the next member serves, and when every member is
+  blocked the call ends with the harness quota notice and the time of the
+  nearest reset. Spend counts from the start of the current window (the window
+  length back from now, or the last reset the ledger saw) and never above the
+  window's own utilization. A missing or stale plan reading, a window the plan
+  does not report and a call with neither session nor purpose always allow.
+  Budgets need a plan that reports five-hour or seven-day windows in its
+  rate-limit headers; other routes are never stopped, and serve and legacy
+  direct routes are not budgeted.
+- **Fit check.** Before a request goes to a plan member, the hub prices the
+  least its prompt can cost of that account's windows (the request's JSON at
+  four bytes a token, a flat 2,000 tokens per image, in the prompt class the
+  learned meter weighs least, or as list cache reads) and compares it with what
+  the window has left after a 2 % reserve. It never guesses the answer length,
+  so it can only underestimate. `claudeFitCheck: warn` (default) counts such a
+  request and sends it; `enforce` skips that member, and when no member has room
+  the call ends with the harness quota notice and the nearest reset;
+  `off` never estimates. A reading without a reset (the overage claim) always
+  allows. `unthrottle_status` prints "fit check: enforce (2 warned, 1 skipped)":
+  calls warned about and members skipped.
+- **Priced rescue.** A turn with a pool failover or a salvage carries what the
+  rescue cost: the plan share of each failed attempt (from its usage report, or,
+  when it had started to answer and sent none, from its prompt alone, priced in
+  the prompt class the meter weighs least and marked estimated), the share of
+  the member that continued a cut answer, and the
+  outcome. An attempt that fails before any output (refused or timed out) is
+  not booked, since nothing says it used quota. Each failed
+  attempt that used quota is its own ledger row (`attempt: failed`), so budgets
+  and the Plan usage card count it. `pool.rescue` decides when a cut
+  answer may continue: `always` (default), `tools` (only a cut inside a tool
+  call's JSON), or `metered` (only when re-sending the prompt costs at most
+  `pool.rescueBudgetShare`, default 1 % of the window, and the next member has
+  room; without an estimate it continues and says so). A refused rescue leaves
+  the cut as the call's result.
+- **Reasoning-safe failover.** A conversation whose latest thinking was signed
+  by one Anthropic account (or by one provider of another kind) fails over to
+  that account's members first (behind the
+  first choice, which never moves); a member of another provider still serves
+  when nobody else can, and the turn records `reasoningDrop`. Thinking is never
+  moved between models.
+- **Cache-safe switches.** Inside a tool loop the session stays on the member
+  whose prompt cache is warm although its plan reads nearly spent
+  (`pool.cacheSafe`, default on); a rate limit still fails over, and a new user
+  turn may switch as before. The turn records `cacheSafeKept`.
+- **Announced incidents (opt-in).** With `statusFeeds.enabled` the plugin polls
+  the Statuspage summaries of Anthropic, OpenAI and xAI (JSON only, one GET per
+  source and interval) and tries a member whose model family an open major or
+  critical incident, or a broken API component, names last: outage behind
+  degraded behind the rest, within the tier the plan rules leave (a warm
+  mid-turn session and an API member at its cap keep their place). Consumer
+  components such as ChatGPT Desktop count for no model. A status page lags the
+  outage it reports, so this only reorders; a real error still fails over, and a
+  page that cannot be read changes nothing.
 - **Meter calibration belongs to the full edition.** It learns what the Claude
   plan meter weighs per token class from the plan own window headers. This build
   has no Claude subscription route, so nothing calibrates here and every plan
@@ -320,6 +392,14 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
     pool:
       enabled: true
       continuation: true # keep a cut answer: whole tool calls, the next member goes on
+      rescue: always     # always | tools | metered: when a cut answer may continue
+      rescueBudgetShare: 0.01 # metered: the most a rescue may cost of the window
+      halfJson: read-only # off | read-only | all: complete a tool call cut inside its JSON
+      cacheSafe: true # keep a tool loop on its warm member although its plan reads nearly spent
+    statusFeeds:         # announced incidents move a member behind the others, never out
+      enabled: false     # opt-in: poll the providers' Statuspage summaries (JSON)
+      intervalSeconds: 60
+      sources: {}        # per provider: own summary URL instead of the default one
     pools:               # failover pools under the "pool" route
       - id: auto
         name: Auto (Claude, Grok, Kimi, GLM, DeepSeek)
@@ -334,9 +414,14 @@ Exported as a `@deepseek-ai/schemastery` `Config` schema:
     claudeThinkingDisplay: summarized  # summarized | omitted
     claudeCacheTtl: auto               # auto | 5m | 1h
     claudeMeterRouting: auto           # auto | off: whether the learned plan meter steers the plan share
+    claudeFitCheck: warn               # off | warn | enforce: compare the prompt's least cost with the window left
     claudeSecondBreakpoint: true       # a fourth marker for tool loops; off after a cache_control 400
     planPrices: { anthropic: 0, xai: 0, openai: 0 }  # USD per month; 0 shows the list price without a ratio
     roiExtraProviders: []  # further route ids counted on the ROI card
+    budgets:             # per-agent plan shares; absent = no budget
+      default: { window: 5h, share: 0.05, action: warn }
+      sessions: [{ id: <session id>, window: 5h, share: 0.02, action: block }]
+      purposes: [{ id: background, window: 7d, share: 0.03, action: block }]
 ```
 
 A pool may set `routing` to `balanced` (default), `fastest`, `cheapest`,
@@ -359,6 +444,14 @@ pinned member (`provider@slot/model`) always uses that account. Routes named in
 are already paid for outside the API: their members count as $0 in
 `cheapest-adequate`, are never counted toward `monthlyCapUsd` and are never
 moved behind it as an API last resort; an explicit list replaces the default.
+
+A budget names a `window` (`5h` or `7d`), a `share` of it above 0 and at most
+1, and an `action`: `warn` (default) marks the turn from 80 %, `block` also
+stops the account once the share is spent. A session entry wins over a purpose
+entry, a purpose entry over `default`; `default` charges the call's session, or
+its purpose when it has no session. An entry without an id or with another
+window is ignored, and `unthrottle_status` names it ("budget config ignored:
+sessions[1]: missing id").
 
 With `routes: hub` a descriptor registers when its key resolves (harness
 credential store first, then the environment), when a keyless loopback server
@@ -415,7 +508,23 @@ member; at most two continuations run per call. When nobody can go on, the
 harness gets the shown text and the original failure as a finish chunk, never a
 thrown error, and the plugin's own repair hook does not re-run that step, which
 would answer a second time. With `pool.continuation: false` a failure after
-output is the call's failure and the repair hook may re-run the step, as before. A failed member cools down: the provider's `Retry-After` when given
+output is the call's failure and the repair hook may re-run the step, as before.
+A cut inside a tool call's JSON is completed when `pool.halfJson` allows it
+(`read-only`, the default: tools with `readOnlyHint` or the names read, grep,
+glob, stat, list, search, web_search, web_fetch; `all`; `off`). A cut after a
+complete value whose arguments fit the tool's schema is closed as it stands;
+otherwise the next member answers one request for the arguments (it re-sends
+the conversation, with output capped at 1,024 tokens and the same `pool.rescue`
+decision as a continuation), which must be JSON, fit the schema and keep every
+member that was complete before the cut; a list or nested object cut short is
+always regenerated, never closed. It needs `pool.continuation` on. The step then ends with the call whole. Anything else, and two
+open calls at once, continue as before. A repair request that got an answer is
+one rescue attempt and its own ledger row (`attempt: repair`); one refused or
+timed out before any output is not booked.
+`pool.rescue` narrows when a cut answer continues: `tools` only after a cut
+inside a tool call's JSON, `metered` only when re-sending the prompt to the next
+member costs at most `pool.rescueBudgetShare` of its window and the fit check
+finds room there. A failed member cools down: the provider's `Retry-After` when given
 (capped at 6 h), otherwise 60 s for rate limits, 15 min for quota, 5 min for
 auth, 1 h for an unknown model, 30 s for transient errors and 15 s for an
 overloaded model (HTTP 529 or an in-stream `overloaded_error`, which cools only
@@ -1041,6 +1150,37 @@ Completed runs per cut point, side by side:
 | mid-second-tool | 80/80 (100%) | 0/80 (0%) | 0/80 (0%) |
 | two-cuts | 80/80 (100%) | 0/80 (0%) | 80/80 (100%) |
 
+Plan cost of the same runs, priced with a fictional meter (0.5 USD of list
+price per percent of the window, 3 USD per million input tokens, output at five
+times input). Rescue is every request after the first. The numbers compare the
+arms; they measure no real plan:
+
+| Arm | Plan % per run | Rescue % per run | Requests per run |
+|---|---|---|---|
+| unthrottle | 0.0096% | 0.0055% | 2 |
+| plain failover | 0.0051% | 0.0009% | 1.14 |
+| text-only | 0.0074% | 0.0033% | 1.57 |
+
+In this model a continued run costs 0.0045 percentage points more than plain
+failover, and plain failover loses 480 of its 560 runs for that saving.
+
+A second set cuts inside a tool call's JSON after a seeded number of frames:
+once in the read-only `read_file` call, once in the `write_file` call after it
+(the bench marks `read_file` with `readOnlyHint`). With `pool.halfJson:
+read-only` the cut read call is regenerated by the next member, checked against
+its schema and the part that was already complete, and the step ends with it
+whole; the write call is never repaired and goes on as before:
+
+| Arm | Runs | Completed | Repaired calls | Repair failures | Half calls |
+|---|---|---|---|---|---|
+| unthrottle | 160 | 160 | 80 | 0 | 0 |
+| plain failover | 160 | 0 | 0 | 0 | 200 |
+| text-only | 160 | 0 | 0 | 0 | 200 |
+
+```powershell
+dsh-unthrottle bench continuation --half-json --seeds 20
+```
+
 Reproduce it with:
 
 ```powershell
@@ -1115,6 +1255,25 @@ checks     tool calls 2/2 whole, 0 duplicate, 0 deferred, 0 half; +0 duplicated,
   re-issues the rest in the next step. The totals count that call as deferred,
   not as broken integrity.
 
+### Conformance: the contract behind the numbers
+
+The bench measures one router. The continuation contract it measures against is
+written down in [docs/continuation-conformance.md](docs/continuation-conformance.md):
+the seven cut points, six invariants for the stream the client sees (one valid
+stream, no duplicated and no missing visible characters, no half tool call, no
+reasoning leak, usage from the serving member), the pass/fail table and the JSON
+report. The same command checks it:
+
+```powershell
+dsh-unthrottle conformance --self
+```
+
+`--self` runs the shipped bench and judges the invariants on the unthrottle arm.
+`--proxy --upstream <url>` starts a loopback proxy that cuts the stream of one
+pool member at a named point, and `--check <stream.jsonl>` judges a recorded
+client stream. The command exits 1 when an invariant fails and 2 on a usage
+error.
+
 ## Serve
 
 `unthrottle serve` puts the hub routes and pools behind loopback endpoints in
@@ -1134,6 +1293,11 @@ one client with the real port and a key placeholder; `--show-key` replaces the
 placeholder with the stored key (creating it if this is the first use). The
 known client ids are `claude-code`, `codex`, `kimi-code`, `opencode`, `cline`,
 `roo`, `continue` and `aider`.
+
+Every call is booked in the plan ledger as `serve:messages`, `serve:openai` or
+`serve:responses`; an `x-unthrottle-session: <id>` header (letters, digits and
+`_.:@/-`, at most 160 characters) groups a client's calls the way a DSH session
+does. Serve calls are not budgeted in this release.
 
 ### Client recipes
 

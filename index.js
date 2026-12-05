@@ -15,6 +15,12 @@ import { createTurnLedger, turnsRoute } from './lib/cockpit/turns.js'
 import { createRoiLedger, roiPath } from './lib/cockpit/roi.js'
 import { listPrice, tokenClasses } from './lib/cockpit/prices.js'
 import { callsLeftOf, createPlanRateLearner, planRatePath } from './lib/plan-rate.js'
+import { createLedger, ledgerPath } from './lib/ledger.js'
+import { createDriftBook, driftPath } from './lib/meter-drift.js'
+import { DEFAULT_STATUS_SOURCES, createStatusFeed } from './lib/status-feed.js'
+import { bookUsage, shareOfCall } from './lib/booking.js'
+import { createBudgetBook } from './lib/budget.js'
+import { cheapestPromptUsage, createFitCheck } from './lib/fit.js'
 import { conversationKey, createCacheBreakBook } from './lib/cache-breaks.js'
 import { SIGNIN_PROVIDERS, createSignIn, signInRoute } from './lib/cockpit/signin.js'
 import { BUILD_EDITION, resolveEdition, subscriptionProviders } from './lib/edition.js'
@@ -101,6 +107,14 @@ export const Config = z.object({
   pool: z.object({
     enabled: z.boolean().default(true)
       .description('Register the "pool" route: one model per pool, failing over to the next member when one is rate limited, out of quota or down.'),
+    rescue: z.union([z.const('always'), z.const('tools'), z.const('metered')]).default('always')
+      .description('When a cut answer may continue on the next member: always; tools only when the cut fell inside a tool call; metered only when re-sending the prompt costs at most rescueBudgetShare of the plan window and the member has room (without an estimate it continues).'),
+    cacheSafe: z.boolean().default(true)
+      .description('Inside a tool loop keep the session on the member whose prompt cache is warm, although its plan is nearly spent; a rate limit still fails over.'),
+    halfJson: z.union([z.const('off'), z.const('read-only'), z.const('all')]).default('read-only')
+      .description('A cut inside a tool call\'s JSON: read-only closes or regenerates calls of read-only tools only, all of every tool, off never; the step then ends with the call whole.'),
+    rescueBudgetShare: z.number().default(0.01)
+      .description('The most a metered rescue may cost, as a share of the plan window (0.01 = 1 %).'),
     continuation: z.boolean().default(true)
       .description('When a member fails after its answer started, keep what was shown: complete tool calls end the step, otherwise the next member continues the text from where it stopped.')
   }).default({ enabled: true, continuation: true }),
@@ -116,6 +130,8 @@ export const Config = z.object({
     .description('How Claude adaptive thinking blocks are returned: summarized (visible in UI) or omitted (encrypted signature only).'),
   claudeCacheTtl: z.union([z.const('auto'), z.const('5m'), z.const('1h')]).default('auto')
     .description('Claude prompt-cache lifetime: auto = 1 hour for conversation turns and 5 minutes for auxiliary requests, or a fixed 5m / 1h.'),
+  claudeFitCheck: z.union([z.const('off'), z.const('warn'), z.const('enforce')]).default('warn')
+    .description('Before a request goes to a plan member, compare the least its prompt can cost with what the plan window has left: warn counts it, enforce skips that member, off never estimates.'),
   claudeMeterRouting: z.union([z.const('auto'), z.const('off')]).default('auto')
     .description('Whether the learned plan meter steers the plan share, the calls-left count and pool parking (auto), or is only shown, with every routing figure on the API list price (off).'),
   claudeSecondBreakpoint: z.boolean().default(true)
@@ -130,6 +146,39 @@ export const Config = z.object({
     .description('Edition. The public value ships without the Claude subscription route; a row can narrow a private build to public but never the other way.'),
   roiExtraProviders: z.array(z.string()).default([])
     .description('Further route ids to count on the ROI card besides the subscriptions (anthropic, xai, openai).'),
+  budgets: z.object({
+    default: z.object({
+      window: z.union([z.const('5h'), z.const('7d')]).default('5h').description('Plan window the share is taken from.'),
+      share: z.number().description('Share of the window, 0.02 = 2 %; must be above 0 and at most 1.'),
+      action: z.union([z.const('warn'), z.const('block')]).default('warn').description('warn marks the turn from 80 % on; block also takes the account out of the pool once the share is spent.')
+    }).description('Budget for every session (or, without one, every purpose) that has no entry of its own. Leave unset for none.'),
+    sessions: z.array(z.object({
+      id: z.string().description('DSH session id.'),
+      window: z.union([z.const('5h'), z.const('7d')]).default('5h').description('Plan window the share is taken from.'),
+      share: z.number().description('Share of the window, 0.02 = 2 %; must be above 0 and at most 1.'),
+      action: z.union([z.const('warn'), z.const('block')]).default('warn').description('warn marks the turn from 80 % on; block also takes the account out of the pool once the share is spent.')
+    })).default([]).description('Budgets for single sessions; a session entry wins over its purpose and the default.'),
+    purposes: z.array(z.object({
+      id: z.string().description('Call purpose, such as background for titles and compaction.'),
+      window: z.union([z.const('5h'), z.const('7d')]).default('5h').description('Plan window the share is taken from.'),
+      share: z.number().description('Share of the window, 0.02 = 2 %; must be above 0 and at most 1.'),
+      action: z.union([z.const('warn'), z.const('block')]).default('warn').description('warn marks the turn from 80 % on; block also takes the account out of the pool once the share is spent.')
+    })).default([]).description('Budgets for call purposes; a purpose entry wins over the default.')
+  }).default({ sessions: [], purposes: [] })
+    .description('Per-agent shares of a plan window, counted in the plan ledger. A missing or learning plan meter always allows; budgets apply to this plugin\'s hub routes and pools, not to serve or legacy routes.'),
+  statusFeeds: z.object({
+    enabled: z.boolean().default(false)
+      .description('Poll the providers\' Statuspage summaries and try members with an announced incident last. Off by default; on, it sends one GET per source and interval. A status page lags the outage it reports.'),
+    intervalSeconds: z.number().default(60)
+      .description('Seconds between two polls (at least 10).'),
+    sources: z.object({
+      anthropic: z.string().default(''),
+      openai: z.string().default(''),
+      xai: z.string().default('')
+    }).default({ anthropic: '', openai: '', xai: '' })
+      .description('Summary URL per provider (https only); empty = the provider\'s public status page.')
+  }).default({ enabled: false, intervalSeconds: 60, sources: { anthropic: '', openai: '', xai: '' } })
+    .description('Announced provider incidents as a routing hint; a real error still fails over.'),
   alerts: z.object({
     url: z.string().default('')
       .description('ntfy topic URL or generic webhook that receives a POST when a route locks; empty = off (DSH_NTFY_URL applies then).'),
@@ -137,8 +186,8 @@ export const Config = z.object({
       .description('Credential ref name of the bearer token (resolved like API key refs), never the token itself; empty = no Authorization header.'),
     minIntervalMinutes: z.number().default(DEFAULT_MIN_INTERVAL_MINUTES)
       .description('Minimum minutes between two alerts for the same event and provider/pool.'),
-    events: z.array(z.union([z.const('quota'), z.const('overage'), z.const('blocked'), z.const('auth'), z.const('pool-exhausted')])).default([...ALERT_EVENTS])
-      .description('Which events are sent: quota (plan window spent), overage (calls draw from billed extra usage, once per billing boundary), blocked (account-level block), auth (sign-in needed), pool-exhausted.')
+    events: z.array(z.union([z.const('quota'), z.const('overage'), z.const('blocked'), z.const('auth'), z.const('pool-exhausted'), z.const('meter-drift')])).default([...ALERT_EVENTS])
+      .description('Which events are sent: quota (plan window spent), overage (calls draw from billed extra usage, once per billing boundary), blocked (account-level block), auth (sign-in needed), pool-exhausted, meter-drift (the plan changed how it weighs a token class, once a day per class).')
   }).default({ url: '', token: '', minIntervalMinutes: DEFAULT_MIN_INTERVAL_MINUTES, events: [...ALERT_EVENTS] })
     .description('Optional push alerts when a route locks. Messages carry provider/pool, model, window, reset time and error code only.')
 })
@@ -260,11 +309,14 @@ export function credentialRecords(credentials) {
  * @property {'hub'|'legacy'} [routes]
  * @property {{ enabled?: boolean, providers?: string[], presets?: boolean, optIn?: string[], dirs?: string[], localProbe?: boolean, prepaid?: string[] }} [hub]
  * @property {Record<string, boolean>} [presets]
- * @property {{ enabled?: boolean, continuation?: boolean }} [pool]
+ * @property {{ enabled?: boolean, continuation?: boolean, rescue?: 'always'|'tools'|'metered', rescueBudgetShare?: number, halfJson?: 'off'|'read-only'|'all', cacheSafe?: boolean }} [pool]
+ * @property {{ enabled?: boolean, intervalSeconds?: number, sources?: { anthropic?: string, openai?: string, xai?: string } }} [statusFeeds]
  * @property {Array<{ id: string, name?: string, members: string[], routing?: string, monthlyCapUsd?: number }>} [pools]
  * @property {'summarized'|'omitted'} [claudeThinkingDisplay]
  * @property {'auto'|'5m'|'1h'} [claudeCacheTtl]
  * @property {'auto'|'off'} [claudeMeterRouting]
+ * @property {'off'|'warn'|'enforce'} [claudeFitCheck]
+ * @property {{ default?: any, sessions?: any[], purposes?: any[] }} [budgets]
  * @property {boolean} [claudeSecondBreakpoint]
  * @property {Record<string, number>} [planPrices]
  * @property {'private'|'public'} [edition]
@@ -307,6 +359,30 @@ export async function apply(ctx, config = {}) {
   const planRates = createPlanRateLearner({ path: planRatePath(), routing: config?.claudeMeterRouting === 'off' ? 'off' : 'auto' })
   void planRates.load()
   ctx.effect?.(() => () => { void planRates.flush() })
+  // One row per served call, in the plan's own unit; the header readings
+  // reconcile it against what the plan reports.
+  const ledger = createLedger({ path: ledgerPath() })
+  // The meter's ready fits per account and window, to see a plan change its weights.
+  const driftBook = createDriftBook({ path: driftPath() })
+  void driftBook.load()
+  ctx.effect?.(() => () => { void driftBook.flush() })
+  // Announced incidents, polled only when the row config turns the feed on.
+  const statusFeed = config?.statusFeeds?.enabled === true
+    ? createStatusFeed({
+        sources: Object.fromEntries(Object.entries(DEFAULT_STATUS_SOURCES).map(([provider, url]) => [provider, String(config.statusFeeds?.sources?.[/** @type {'anthropic'|'openai'|'xai'} */ (provider)] || url)])),
+        intervalMs: Math.max(10, Number(config.statusFeeds?.intervalSeconds) || 60) * 1000
+      })
+    : undefined
+  if (statusFeed) {
+    statusFeed.start()
+    ctx.effect?.(() => () => statusFeed.stop())
+  }
+  void ledger.load()
+  ctx.effect?.(() => () => { void ledger.flush() })
+  // Per-agent plan budgets over the ledger; without config every check allows.
+  const budgetBook = createBudgetBook({ config: config?.budgets, ledger, usage })
+  // The prompt fit check; off builds nothing, so the estimator never runs.
+  const fitGate = createFitCheck({ mode: config?.claudeFitCheck ?? 'warn', usage, planRates })
   // Which segment of a Claude request broke the prompt cache, per conversation;
   // the same book keeps the fourth breakpoint state and what it saved.
   const cacheBreaks = createCacheBreakBook({ secondBreakpoint: config?.claudeSecondBreakpoint !== false })
@@ -331,7 +407,32 @@ export async function apply(ctx, config = {}) {
   }
   /** A new plan reading of an account also feeds the learned rate. */
   const notePlanReading = (/** @type {string} */ account, /** @type {any} */ headers) => {
-    if (usage.record(account, headers)) planRates.reading(account, usage.get(account))
+    if (usage.record(account, headers)) {
+      planRates.reading(account, usage.get(account))
+      ledger.reading(account, usage.get(account))
+      noteDrift(account)
+    }
+  }
+  /** A plan whose learned class weights moved is announced once a day per class. */
+  const noteDrift = (/** @type {string} */ account) => {
+    try {
+      const reading = usage.get(account)
+      if (!reading) return
+      let stored = false
+      for (const entry of planRates.estimate(account, reading)) {
+        if (!entry?.meter || !driftBook.observe({ account, window: String(entry.window), report: entry.meter })) continue
+        stored = true
+        const result = driftBook.drift({ account, window: String(entry.window) })
+        if (!result.changed || !driftBook.alertDue({ account, window: String(entry.window), class: result.class })) continue
+        const [provider, slot] = account.split('@')
+        void notifier.notify({ type: 'meter-drift', provider, ...(slot ? { account: slot } : {}), window: String(entry.window), class: result.class, from: result.from, to: result.to })
+      }
+      // Within the hour a fit only replaces the newest snapshot; the file is
+      // written when a new hourly snapshot opens and when the plugin stops.
+      if (stored && driftBook.pending()) void driftBook.flush()
+    } catch {
+      // drift is a report, never part of a call
+    }
   }
   /** A spent plan window gets its window name and reset time from the last reading. */
   const raiseAlert = (/** @type {any} */ event) => {
@@ -374,6 +475,11 @@ export async function apply(ctx, config = {}) {
     // toward the size of "a call" that calls-left is measured in.
     // The token classes feed the meter calibration (lib/meter.js).
     else planRates.cost(account, usd, { background: typeof extra?.purpose === 'string' && extra.purpose !== '', classes: tokenClasses(provider, model, used, extra || {}) })
+    try {
+      bookUsage({ provider, model, used, extra: extra || {}, ledger, planRates, usage })
+    } catch {
+      // statistics only
+    }
   }
   ctx.effect?.(() => () => { void roi.flush() })
   // A provider JSON body above the 1 MiB cap is dropped; say so instead of
@@ -540,6 +646,11 @@ export async function apply(ctx, config = {}) {
         claudeThinkingDisplay: config?.claudeThinkingDisplay || 'summarized',
         claudeCacheTtl: config?.claudeCacheTtl || 'auto',
         poolContinuation: config?.pool?.continuation !== false,
+        rescuePolicy: config?.pool?.rescue ?? 'always',
+        halfJson: config?.pool?.halfJson ?? 'read-only',
+        cacheSafe: config?.pool?.cacheSafe !== false,
+        ...(statusFeed ? { statusOf: (/** @type {string} */ provider, /** @type {string} */ model) => statusFeed.stateOf(provider, model) } : {}),
+        ...(typeof config?.pool?.rescueBudgetShare === 'number' ? { rescueBudgetShare: config.pool.rescueBudgetShare } : {}),
         onCacheReport: noteCacheReport,
         secondBreakpoint: (account, model) => cacheBreaks.secondMarker(account, model),
         onSecondBreakpointRejected: (account, model, reason) => cacheBreaks.rejectSecondMarker(account, model, reason),
@@ -548,6 +659,31 @@ export async function apply(ctx, config = {}) {
 planCallsLeft: (account) => {
           const reading = usage.get(account)
           return callsLeftOf(reading, planUtilizationOf(reading) !== undefined, reading ? planRates.estimate(account, reading) : [], Date.now())
+        },
+        budgetCheck: (input) => budgetBook.check(input),
+        ...(fitGate ? { fitCheck: (member, options) => fitGate.check(member, options), onFit: (action, count) => fitGate.note(action, count) } : {}),
+        // A failed attempt's or a continuation's plan share, for the rescue on the turn.
+        priceOf: ({ provider, model, usage: used, account }) => shareOfCall({ provider, model, used, account, planRates, usage }),
+        // A failed attempt's usage goes to the ledger only; the ROI card counts served calls.
+        onAttemptUsage: (provider, model, used, extra) => {
+          try {
+            // An estimate is booked in the prompt class the account's learned
+            // meter weighs least, so it never charges a budget more than the
+            // attempt can have used.
+            let booked = used
+            let bookedExtra = extra
+            if (extra?.estimated && typeof used?.cacheReadTokens === 'number') {
+              const account = typeof extra.account === 'string' && extra.account ? extra.account : provider
+              const reading = usage.get(account)
+              const meter = reading ? planRates.estimate(account, reading)[0]?.meter : undefined
+              const cheapest = cheapestPromptUsage(used.cacheReadTokens, meter)
+              booked = cheapest.usage
+              bookedExtra = { ...extra, ...(cheapest.cacheTtl ? { cacheTtl: cheapest.cacheTtl } : {}) }
+            }
+            bookUsage({ provider, model, used: booked, extra: bookedExtra, ledger, planRates, usage })
+          } catch {
+            // statistics only
+          }
         },
         onRateLimit: (provider, headers) => {
           notePlanReading(provider, headers)
@@ -849,6 +985,12 @@ planCallsLeft: (account) => {
     selection: lastSelection,
     usage,
     planRates: (account) => planRates.estimate(account, usage.get(account)),
+    ledger: () => ledger.summary(),
+    budgets: () => budgetBook.status(),
+    budgetProblems: budgetBook.budgets.problems,
+    fit: () => (fitGate ? fitGate.status() : { state: 'off', warnings: 0, blocks: 0 }),
+    drift: () => driftBook.status(),
+    statusFeed: () => (statusFeed ? statusFeed.status() : []),
     cacheBreaks: cacheBreaks.recent(),
     cacheTtl: cacheBreaks.ttlSummary(),
     meterRouting: config?.claudeMeterRouting === 'off' ? 'off' : 'auto',
