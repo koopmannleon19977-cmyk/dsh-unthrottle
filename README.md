@@ -12,7 +12,7 @@ local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
-Status: `1.13.2`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.13.3`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -764,8 +764,10 @@ acknowledgement, and `tos-risk` (account-level block risk, for example
 Antigravity) and `manual` never register by default. `presets.<id>: false`
 turns one off, `presets.<id>: true` forces a preset on except `consumer-oauth`,
 which only the acknowledgement enables, and `hub.presets: false` turns every
-preset off. Credentials are resolved BYOK-first: a resolved key wins (the
-store first, then the environment); otherwise the adapter reads the grant's
+preset off. The Claude plan grant and its named accounts take `consumer-oauth`
+only: a descriptor that names one under another policy is a schema error, so a
+custom descriptor cannot skip the acknowledgement. Credentials are resolved
+BYOK-first: a resolved key wins (the store first, then the environment); otherwise the adapter reads the grant's
 access token. Missing grants and refresh failures become `AUTH` errors that
 name `node bin/login.mjs login <provider>`; a 401 retries once with a forced
 refresh, and a block reason from the vendor is recorded through the store.
@@ -1278,8 +1280,10 @@ error.
 
 `unthrottle serve` puts the hub routes and pools behind loopback endpoints in
 the Anthropic Messages, OpenAI chat-completions and OpenAI Responses formats,
-so a local client gets failover and mid-stream continuation without knowing
-about any of them. It binds `127.0.0.1` by default, generates a local serve key
+so a local client goes through the same failover and mid-stream continuation
+as the harness. Routes that need the consumer-plan acknowledgement
+(`consumer-oauth`) stay out; Known limits below lists what does not pass
+through. It binds `127.0.0.1` by default, generates a local serve key
 on first start under `$DSH_HOME` beside the plugin's other files and prints that
 key once.
 
