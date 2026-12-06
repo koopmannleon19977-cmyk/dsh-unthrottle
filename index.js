@@ -23,7 +23,7 @@ import { createBudgetBook } from './lib/budget.js'
 import { cheapestPromptUsage, createFitCheck } from './lib/fit.js'
 import { conversationKey, createCacheBreakBook } from './lib/cache-breaks.js'
 import { SIGNIN_PROVIDERS, createSignIn, signInRoute } from './lib/cockpit/signin.js'
-import { BUILD_EDITION, resolveEdition, subscriptionProviders } from './lib/edition.js'
+import { BUILD_EDITION, isPublicEdition, resolveEdition, subscriptionProviders } from './lib/edition.js'
 import { acknowledgementMissing, patchLine } from './lib/compliance.js'
 import { providerActions } from './lib/cockpit/providers.js'
 import { CREDENTIAL_PROVIDERS, GrantStore, LEGACY_RECORD_SCOPE, RECORD_SCOPE, legacyGrantFile, migrateLegacyGrants, migrateRecordScope } from './lib/credentials.js'
@@ -57,18 +57,27 @@ const LOGIN_SCRIPT = fileURLToPath(new URL('./bin/login.mjs', import.meta.url))
 /** The row id `cordis.patch.yml` gives this bundle; the row that serves the cockpit routes. */
 export const ROW_ID = 'unthrottle'
 
+/**
+ * Whether this build ships the Claude subscription route. The public build
+ * does not, so its schema has no toggle, preset, plan price, meter flag or
+ * acknowledgement example for it: those keys exist in the full edition only.
+ */
+const FULL = !isPublicEdition(BUILD_EDITION)
+/** @template {object} T @param {() => T} shape built only in the full edition, so the public schema never creates what it leaves out @returns {T|{}} */
+const fullOnly = (shape) => (FULL ? shape() : {})
+
 const providerToggle = (defaultEnabled, label) => z.object({
   enabled: z.boolean().default(defaultEnabled).description(`Register the ${label} subscription route when a grant is present.`)
 }).default({ enabled: defaultEnabled })
 
 export const Config = z.object({
   providers: z.object({
-    anthropic: providerToggle(true, 'Claude Pro/Max'),
+    ...fullOnly(() => ({ anthropic: providerToggle(true, 'Claude Pro/Max') })),
     xai: providerToggle(true, 'SuperGrok / X Premium'),
     openai: providerToggle(true, 'ChatGPT plan (Sign in with ChatGPT)'),
     antigravity: providerToggle(false, 'Google Antigravity (Gemini-only, account TOS risk)')
   }).default({
-    anthropic: { enabled: true },
+    ...fullOnly(() => ({ anthropic: { enabled: true } })),
     xai: { enabled: true },
     openai: { enabled: true },
     antigravity: { enabled: false }
@@ -77,9 +86,9 @@ export const Config = z.object({
     .description('Route registration. hub (default) serves subscriptions through the registry presets and keeps the verified provider modules as their transport; legacy keeps the direct subscription routes and only adds BYOK hub routes.'),
   compliance: z.object({
     acknowledged: z.array(z.string()).default([])
-      .description('Consumer-plan OAuth routes you have acknowledged by provider id, e.g. [anthropic]. A route listed in its descriptor as consumer-oauth stays unregistered until its provider appears here; an API key is the conforming path. "dsh-unthrottle ack <provider>" prints the line.')
+      .description(`Consumer-plan OAuth routes you have acknowledged by provider id${FULL ? ', e.g. [anthropic]' : ''}. A route listed in its descriptor as consumer-oauth stays unregistered until its provider appears here${FULL ? '; an API key is the conforming path. "dsh-unthrottle ack <provider>" prints the line.' : '.'}`)
   }).default({ acknowledged: [] })
-    .description('Acknowledgement for consumer-plan OAuth routes. Unacknowledged routes are reported as needs-ack in the cockpit; presets.<id>: true cannot replace this.'),
+    .description('Acknowledgement for consumer-plan OAuth routes. Unacknowledged routes are reported as acknowledgement needed in the cockpit; presets.<id>: true cannot replace this.'),
   hub: z.object({
     enabled: z.boolean().default(true)
       .description('Register descriptors from providers.d as model routes.'),
@@ -98,23 +107,29 @@ export const Config = z.object({
   }).default({ enabled: true, providers: [], presets: true, optIn: [], dirs: [], localProbe: true, prepaid: ['deepseek-account'] })
     .description('Provider hub. A descriptor whose id is claimed by a legacy subscription route stays with that route.'),
   presets: z.object({
-    anthropic: z.boolean().default(true).description('Enable the Anthropic subscription preset.'),
+    ...fullOnly(() => ({ anthropic: z.boolean().default(true).description('Enable the Anthropic subscription preset.') })),
     xai: z.boolean().default(true).description('Enable the xAI subscription preset.'),
     openai: z.boolean().default(true).description('Enable the ChatGPT-plan subscription preset.'),
     antigravity: z.boolean().default(false).description('Enable the Antigravity preset (account-level TOS risk).')
-  }).default({ anthropic: true, xai: true, openai: true, antigravity: false })
+  }).default({ ...fullOnly(() => ({ anthropic: true })), xai: true, openai: true, antigravity: false })
     .description('Per-provider preset overrides; the policy default applies when a value is absent.'),
   pool: z.object({
     enabled: z.boolean().default(true)
       .description('Register the "pool" route: one model per pool, failing over to the next member when one is rate limited, out of quota or down.'),
     rescue: z.union([z.const('always'), z.const('tools'), z.const('metered')]).default('always')
-      .description('When a cut answer may continue on the next member: always; tools only when the cut fell inside a tool call; metered only when re-sending the prompt costs at most rescueBudgetShare of the plan window and the member has room (without an estimate it continues).'),
+      .description(`When a cut answer may continue on the next member: always; tools only when the cut fell inside a tool call; ${FULL
+        ? 'metered only when re-sending the prompt costs at most rescueBudgetShare of the plan window and the member has room (without an estimate it continues).'
+        : 'metered needs a price in a share of a plan window, which this edition never has, so it continues like always.'}`),
     cacheSafe: z.boolean().default(true)
-      .description('Inside a tool loop keep the session on the member whose prompt cache is warm, although its plan is nearly spent; a rate limit still fails over.'),
+      .description(FULL
+        ? 'Inside a tool loop keep the session on the member whose prompt cache is warm, although its plan is nearly spent; a rate limit still fails over.'
+        : 'No effect in this edition: no route reports a plan as almost spent. A session keeps its member unless that member is cooling, is an API member past the monthly cap, or is named by an announced incident (statusFeeds).'),
     halfJson: z.union([z.const('off'), z.const('read-only'), z.const('all')]).default('read-only')
       .description('A cut inside a tool call\'s JSON: read-only closes or regenerates calls of read-only tools only, all of every tool, off never; the step then ends with the call whole.'),
     rescueBudgetShare: z.number().default(0.01)
-      .description('The most a metered rescue may cost, as a share of the plan window (0.01 = 1 %).'),
+      .description(FULL
+        ? 'The most a metered rescue may cost, as a share of the plan window (0.01 = 1 %).'
+        : 'Only metered reads this, and it has no price to check against in this edition.'),
     continuation: z.boolean().default(true)
       .description('When a member fails after its answer started, keep what was shown: complete tool calls end the step, otherwise the next member continues the text from where it stopped.')
   }).default({ enabled: true, continuation: true }),
@@ -122,31 +137,45 @@ export const Config = z.object({
     id: z.string().description('Model id under the pool route, for example "auto".'),
     name: z.string().default('').description('Display name in the model picker.'),
     members: z.array(z.string()).description('Ordered "provider/model" entries; any registered harness route may be a member. "provider@slot/model" pins a subscription member to one named account of yours.'),
-    routing: z.union([z.const('balanced'), z.const('fastest'), z.const('cheapest'), z.const('quota'), z.const('cheapest-adequate')]).description('Member ordering policy once health/latency signals exist; balanced is the default. cheapest-adequate orders available members by estimated list-price cost per call, subscriptions with plan room counting as 0.'),
+    routing: z.union([z.const('balanced'), z.const('fastest'), z.const('cheapest'), z.const('quota'), z.const('cheapest-adequate')]).description(`Member ordering policy once health/latency signals exist; balanced is the default. cheapest-adequate orders available members by estimated list-price cost per call, subscriptions ${FULL ? 'with plan room ' : ''}counting as 0.`),
     monthlyCapUsd: z.number().description('Optional monthly budget in USD for members billed to an API key; once their list-price value this month reaches it, they are only the last resort.')
   })).default(DEFAULT_POOLS.map(pool => ({ id: pool.id, name: pool.name, members: [...pool.members] })))
     .description('Failover pools. Members without a credential or route are skipped.'),
-  claudeThinkingDisplay: z.union([z.const('summarized'), z.const('omitted')]).default('summarized')
-    .description('How Claude adaptive thinking blocks are returned: summarized (visible in UI) or omitted (encrypted signature only).'),
-  claudeCacheTtl: z.union([z.const('auto'), z.const('5m'), z.const('1h')]).default('auto')
-    .description('Claude prompt-cache lifetime: auto = 1 hour for conversation turns and 5 minutes for auxiliary requests, or a fixed 5m / 1h.'),
-  claudeFitCheck: z.union([z.const('off'), z.const('warn'), z.const('enforce')]).default('warn')
-    .description('Before a request goes to a plan member, compare the least its prompt can cost with what the plan window has left: warn counts it, enforce skips that member, off never estimates.'),
-  claudeMeterRouting: z.union([z.const('auto'), z.const('off')]).default('auto')
-    .description('Whether the learned plan meter steers the plan share, the calls-left count and pool parking (auto), or is only shown, with every routing figure on the API list price (off).'),
-  claudeSecondBreakpoint: z.boolean().default(true)
-    .description('Stamp a fourth prompt-cache breakpoint on the previous user turn so tool loops stay inside Anthropic\'s 20-block lookback. Turned off per account and model once the provider rejects it.'),
+  // Only the subscription module reads these three: the API-key route sends no
+  // cache markers and no thinking display, so the public schema does not offer them.
+  ...fullOnly(() => ({
+    claudeThinkingDisplay: z.union([z.const('summarized'), z.const('omitted')]).default('summarized')
+      .description('How Claude adaptive thinking blocks are returned: summarized (visible in UI) or omitted (encrypted signature only).'),
+    claudeCacheTtl: z.union([z.const('auto'), z.const('5m'), z.const('1h')]).default('auto')
+      .description('Claude prompt-cache lifetime: auto = 1 hour for conversation turns and 5 minutes for auxiliary requests, or a fixed 5m / 1h.')
+  })),
+  // The fit check and the budgets price a call in a share of a plan window, which
+  // needs a learned plan rate. The public routes report windows through generic
+  // rate-limit headers only, the learner drops those, and no window gets a rate
+  // (lib/plan-rate.js), so neither could ever act and the public schema omits them.
+  ...fullOnly(() => ({
+    claudeFitCheck: z.union([z.const('off'), z.const('warn'), z.const('enforce')]).default('warn')
+      .description('Before a request goes to a plan member, compare the least its prompt can cost with what the plan window has left: warn counts it, enforce skips that member, off never estimates.')
+  })),
+  ...fullOnly(() => ({
+    claudeMeterRouting: z.union([z.const('auto'), z.const('off')]).default('auto')
+      .description('Whether the learned plan meter steers the plan share, the calls-left count and pool parking (auto), or is only shown, with every routing figure on the API list price (off).')
+  })),
+  ...fullOnly(() => ({
+    claudeSecondBreakpoint: z.boolean().default(true)
+      .description('Stamp a fourth prompt-cache breakpoint on the previous user turn so tool loops stay inside Anthropic\'s 20-block lookback. Turned off per account and model once the provider rejects it.')
+  })),
   planPrices: z.object({
-    anthropic: z.number().default(0).description('Monthly price of the Claude plan in USD; 0 shows the API value without a ratio.'),
+    ...fullOnly(() => ({ anthropic: z.number().default(0).description('Monthly price of the Claude plan in USD; 0 shows the API value without a ratio.') })),
     xai: z.number().default(0).description('Monthly price of the Grok plan in USD.'),
     openai: z.number().default(0).description('Monthly price of the ChatGPT plan in USD.')
-  }).default({ anthropic: 0, xai: 0, openai: 0 })
+  }).default({ ...fullOnly(() => ({ anthropic: 0 })), xai: 0, openai: 0 })
     .description('What each subscription costs per month, to compare with the API list-price value of its use.'),
   edition: z.union([z.const('private'), z.const('public')]).default('private')
     .description('Edition. The public value ships without the Claude subscription route; a row can narrow a private build to public but never the other way.'),
   roiExtraProviders: z.array(z.string()).default([])
-    .description('Further route ids to count on the ROI card besides the subscriptions (anthropic, xai, openai).'),
-  budgets: z.object({
+    .description(`Further route ids to count on the ROI card besides the subscriptions (${FULL ? 'anthropic, ' : ''}xai, openai).`),
+  ...fullOnly(() => ({ budgets: z.object({
     default: z.object({
       window: z.union([z.const('5h'), z.const('7d')]).default('5h').description('Plan window the share is taken from.'),
       share: z.number().description('Share of the window, 0.02 = 2 %; must be above 0 and at most 1.'),
@@ -165,7 +194,7 @@ export const Config = z.object({
       action: z.union([z.const('warn'), z.const('block')]).default('warn').description('warn marks the turn from 80 % on; block also takes the account out of the pool once the share is spent.')
     })).default([]).description('Budgets for call purposes; a purpose entry wins over the default.')
   }).default({ sessions: [], purposes: [] })
-    .description('Per-agent shares of a plan window, counted in the plan ledger. A missing or learning plan meter always allows; budgets apply to this plugin\'s hub routes and pools, not to serve or legacy routes.'),
+    .description('Per-agent shares of a plan window, counted in the plan ledger. A missing or learning plan meter always allows; budgets apply to this plugin\'s hub routes and pools, not to serve or legacy routes.') })),
   statusFeeds: z.object({
     enabled: z.boolean().default(false)
       .description('Poll the providers\' Statuspage summaries and try members with an announced incident last. Off by default; on, it sends one GET per source and interval. A status page lags the outage it reports.'),
@@ -187,7 +216,7 @@ export const Config = z.object({
     minIntervalMinutes: z.number().default(DEFAULT_MIN_INTERVAL_MINUTES)
       .description('Minimum minutes between two alerts for the same event and provider/pool.'),
     events: z.array(z.union([z.const('quota'), z.const('overage'), z.const('blocked'), z.const('auth'), z.const('pool-exhausted'), z.const('meter-drift')])).default([...ALERT_EVENTS])
-      .description('Which events are sent: quota (plan window spent), overage (calls draw from billed extra usage, once per billing boundary), blocked (account-level block), auth (sign-in needed), pool-exhausted, meter-drift (the plan changed how it weighs a token class, once a day per class).')
+      .description(`Which events are sent: quota (plan window spent), ${FULL ? 'overage (calls draw from billed extra usage, once per billing boundary), ' : ''}blocked (account-level block), auth (sign-in needed), pool-exhausted${FULL ? ', meter-drift (the plan changed how it weighs a token class, once a day per class)' : ''}.`)
   }).default({ url: '', token: '', minIntervalMinutes: DEFAULT_MIN_INTERVAL_MINUTES, events: [...ALERT_EVENTS] })
     .description('Optional push alerts when a route locks. Messages carry provider/pool, model, window, reset time and error code only.')
 })
@@ -358,7 +387,7 @@ export async function apply(ctx, config = {}) {
   // learned from consecutive readings and the calls in between.
   const planRates = createPlanRateLearner({ path: planRatePath(), routing: config?.claudeMeterRouting === 'off' ? 'off' : 'auto' })
   void planRates.load()
-  ctx.effect?.(() => () => { void planRates.flush() })
+  ctx.effect?.(() => () => { void planRates.close() })
   // One row per served call, in the plan's own unit; the header readings
   // reconcile it against what the plan reports.
   const ledger = createLedger({ path: ledgerPath() })
@@ -382,7 +411,8 @@ export async function apply(ctx, config = {}) {
   // Per-agent plan budgets over the ledger; without config every check allows.
   const budgetBook = createBudgetBook({ config: config?.budgets, ledger, usage })
   // The prompt fit check; off builds nothing, so the estimator never runs.
-  const fitGate = createFitCheck({ mode: config?.claudeFitCheck ?? 'warn', usage, planRates })
+  // The public schema has no such key and no window there gets a rate, so the check could only allow.
+  const fitGate = createFitCheck({ mode: FULL ? config?.claudeFitCheck ?? 'warn' : 'off', usage, planRates })
   // Which segment of a Claude request broke the prompt cache, per conversation;
   // the same book keeps the fourth breakpoint state and what it saved.
   const cacheBreaks = createCacheBreakBook({ secondBreakpoint: config?.claudeSecondBreakpoint !== false })
@@ -984,7 +1014,9 @@ planCallsLeft: (account) => {
     reachable,
     selection: lastSelection,
     usage,
-    planRates: (account) => planRates.estimate(account, usage.get(account)),
+    // A standard rate-limit window gets no rate (the learner drops it), so the
+    // public cockpit would show "learning" for ever; it shows the window alone.
+    planRates: FULL ? (account) => planRates.estimate(account, usage.get(account)) : undefined,
     ledger: () => ledger.summary(),
     budgets: () => budgetBook.status(),
     budgetProblems: budgetBook.budgets.problems,

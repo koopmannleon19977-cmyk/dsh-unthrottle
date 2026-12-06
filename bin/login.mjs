@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url'
 import * as antigravityAuth from '../lib/antigravity-auth.js'
 import { normalizeSlot } from '../lib/accounts.js'
 import { CREDENTIAL_PROVIDERS, LEGACY_RECORD_SCOPE, RECORD_SCOPE, REFRESH, legacyGrantFile, legacyRecordKey, legacyRefName, migrateLegacyGrants, migrateRecordScope, parseGrant, recordKey } from '../lib/credentials.js'
+import { BUILD_EDITION, notInBuild as notInBuildText, subscriptionProviders } from '../lib/edition.js'
 import * as openaiAuth from '../lib/openai-auth.js'
 import { createRegistrations } from '../lib/openai-registration.js'
 import { CLAUDE, loginClaude, loginXai } from '../lib/provider-auth.js'
@@ -256,14 +257,36 @@ async function legacyFileProviders() {
 }
 
 /**
+ * The providers of a list that this build serves. The public edition ships no
+ * Claude plan route, so every command that walks or names the credential
+ * providers asks the edition, the way the routes and presets do.
+ * @param {readonly string[]} providers
+ * @param {{ edition?: 'private'|'public' }} [options]
+ */
+function providersOf(providers, options = {}) {
+  return subscriptionProviders(providers, options.edition || BUILD_EDITION)
+}
+
+/**
+ * Say why a request names no provider of this build.
+ * @param {readonly string[]} wanted
+ * @param {(message: string) => void} log
+ * @returns {number} exit code
+ */
+function notInBuild(wanted, log) {
+  log(notInBuildText(wanted))
+  return 1
+}
+
+/**
  * @param {{ path: string, records: any, store: import('../lib/credentials.js').GrantStore }} opened
- * @param {{ log?: (message: string) => void }} [options]
+ * @param {{ log?: (message: string) => void, edition?: 'private'|'public' }} [options]
  */
 export async function commandStatus({ path, records, store }, options = {}) {
   const log = options.log || ((message) => console.log(message))
   log(`store: ${path}`)
   const inFile = await legacyFileProviders()
-  for (const provider of CREDENTIAL_PROVIDERS) {
+  for (const provider of providersOf(CREDENTIAL_PROVIDERS, options)) {
     const grant = await store.read(provider)
     let line = `  ${provider.padEnd(12)} `
     if (!grant) {
@@ -298,30 +321,44 @@ function accountsSummary(accounts) {
   return `; ${accounts.length} accounts: ${names.join(', ')}`
 }
 
-async function commandTest({ store }, provider) {
+/**
+ * @param {{ store: import('../lib/credentials.js').GrantStore }} opened
+ * @param {string|undefined} provider
+ * @param {{ log?: (message: string) => void, edition?: 'private'|'public' }} [options]
+ * @returns {Promise<number>} exit code
+ */
+export async function commandTest({ store }, provider, options = {}) {
+  const log = options.log || ((message) => console.log(message))
   const module = PROVIDERS[requireProvider(provider)]
+  if (!providersOf([provider], options).length) return notInBuild([provider], log)
   const grant = await store.fresh(provider)
   const models = await module.listModels(grant.access)
-  console.log(`${provider}: ${models.length} models`)
-  for (const model of models) console.log(`  ${model.id}${model.name && model.name !== model.id ? `  (${model.name})` : ''}`)
+  log(`${provider}: ${models.length} models`)
+  for (const model of models) log(`  ${model.id}${model.name && model.name !== model.id ? `  (${model.name})` : ''}`)
   return 0
 }
 
-async function commandDoctor({ path, store }) {
-  console.log(`store: ${path}`)
+/**
+ * @param {{ path: string, store: Pick<import('../lib/credentials.js').GrantStore, 'read'|'fresh'> }} opened
+ * @param {{ log?: (message: string) => void, edition?: 'private'|'public' }} [options]
+ * @returns {Promise<number>} exit code
+ */
+export async function commandDoctor({ path, store }, options = {}) {
+  const log = options.log || ((message) => console.log(message))
+  log(`store: ${path}`)
   credentialAclCheck(path)
   let bad = 0
-  for (const [provider, module] of Object.entries(PROVIDERS)) {
+  for (const [provider, module] of Object.entries(PROVIDERS).filter(([name]) => providersOf([name], options).length)) {
     let grant = await store.read(provider)
     if (!grant) {
-      console.log(`\n${provider}: no grant`)
+      log(`\n${provider}: no grant`)
       continue
     }
     const needsPair = provider === 'antigravity' && !grant.clientId
-    console.log(`\n${provider}: access expires in ${minutesUntil(grant.expires)}${needsPair ? ', client pair missing' : ''}${grant.blocked ? `, BLOCKED (${grant.blocked.reason})` : ''}`)
+    log(`\n${provider}: access expires in ${minutesUntil(grant.expires)}${needsPair ? ', client pair missing' : ''}${grant.blocked ? `, BLOCKED (${grant.blocked.reason})` : ''}`)
     if (needsPair) {
       bad++
-      console.log('  refresh needs clientId/clientSecret of the Antigravity CLI; store them next to the grant')
+      log('  refresh needs clientId/clientSecret of the Antigravity CLI; store them next to the grant')
     }
     if (grant.blocked) {
       bad++
@@ -330,10 +367,10 @@ async function commandDoctor({ path, store }) {
     try {
       grant = await store.fresh(provider)
       const models = await module.listModels(grant.access)
-      console.log(`  live catalog: ${models.length} models (${models.slice(0, 3).map(model => model.id).join(', ')}${models.length > 3 ? ', …' : ''})`)
+      log(`  live catalog: ${models.length} models (${models.slice(0, 3).map(model => model.id).join(', ')}${models.length > 3 ? ', …' : ''})`)
     } catch (error) {
       bad++
-      console.log(`  live catalog FAILED: ${error && error.code ? `${error.code}: ` : ''}${error instanceof Error ? error.message : String(error)}`)
+      log(`  live catalog FAILED: ${error && error.code ? `${error.code}: ` : ''}${error instanceof Error ? error.message : String(error)}`)
     }
   }
   return bad === 0 ? 0 : 1
@@ -512,12 +549,16 @@ async function grantOfSlot(store, provider, slot) {
  * active marker and access expiry. Labels and slots only, never a token.
  * @param {{ store: import('../lib/credentials.js').GrantStore }} opened
  * @param {string|undefined} provider
- * @param {{ log?: (message: string) => void }} [options]
+ * @param {{ log?: (message: string) => void, edition?: 'private'|'public' }} [options]
  * @returns {Promise<number>} exit code
  */
 export async function commandAccounts({ store }, provider, options = {}) {
   const log = options.log || ((message) => console.log(message))
-  const providers = provider ? [requireProvider(provider)] : CREDENTIAL_PROVIDERS
+  // This build's own provider list, not just the store's: the public edition
+  // ships no Claude plan route, so it has no Claude plan account to list.
+  const wanted = provider ? [requireProvider(provider)] : CREDENTIAL_PROVIDERS
+  const providers = providersOf(wanted, options)
+  if (!providers.length) return notInBuild(wanted, log)
   for (const name of providers) {
     const accounts = await store.accountsOf(name)
     if (!accounts.length) {
@@ -542,12 +583,13 @@ export async function commandAccounts({ store }, provider, options = {}) {
  * @param {{ store: import('../lib/credentials.js').GrantStore }} opened
  * @param {string|undefined} provider
  * @param {string|undefined} slot
- * @param {{ log?: (message: string) => void }} [options]
+ * @param {{ log?: (message: string) => void, edition?: 'private'|'public' }} [options]
  * @returns {Promise<number>} exit code
  */
 export async function commandSwitch({ store }, provider, slot, options = {}) {
   const log = options.log || ((message) => console.log(message))
   requireProvider(provider)
+  if (!providersOf([provider], options).length) return notInBuild([provider], log)
   const requested = String(slot ?? '').trim()
   let wanted = ''
   if (requested !== '' && !DEFAULT_ACCOUNT_WORDS.has(requested.toLowerCase())) {

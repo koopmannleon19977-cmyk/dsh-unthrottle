@@ -88,19 +88,33 @@ export function createServeMeter(options = {}) {
 }
 
 /**
- * Stop the server on a signal: write what the meter holds, close, exit 0. A
- * failed write only loses this process's last entries.
- * @param {{ close: () => Promise<void> }} serve
+ * Write what the meter holds. A failed write only loses this process's last
+ * entries.
  * @param {{ flush: () => Promise<void> }|undefined} meter
- * @param {(code: number) => void} [exit]
  */
-export async function shutdown(serve, meter, exit = (code) => process.exit(code)) {
+async function flushMeter(meter) {
   try {
     await meter?.flush()
   } catch {
     // best effort
   }
+}
+
+/**
+ * Stop the server on a signal: write what the meter holds, close, write what the
+ * close booked, exit 0. A failed write only loses this process's last entries.
+ * @param {{ close: () => Promise<void> }} serve
+ * @param {{ flush: () => Promise<void> }|undefined} meter
+ * @param {(code: number) => void} [exit]
+ */
+export async function shutdown(serve, meter, exit = (code) => process.exit(code)) {
+  await flushMeter(meter)
   await serve.close()
+  // A request that is still running finishes inside the close: its usage chunk
+  // books a ledger entry through onUsage and its plan reading books an interval.
+  // The flush above wrote what was pending when it started, and the meter's
+  // timers are unref'd, so an exit here drops both.
+  await flushMeter(meter)
   exit(0)
 }
 

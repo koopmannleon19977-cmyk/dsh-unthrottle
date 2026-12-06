@@ -18,6 +18,7 @@ import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { BUILD_EDITION, missingProvider, notInBuild } from '../lib/edition.js'
 import { CLAUDE } from '../lib/provider-auth.js'
 import { AUP_URL, CONSUMER_OAUTH, patchLine } from '../lib/compliance.js'
 import { isEntryPoint } from './entry-point.mjs'
@@ -26,12 +27,17 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 /**
  * The acknowledgement line for a consumer-plan route. The command writes
- * nothing: the config belongs to the profile the human edits.
+ * nothing: the config belongs to the profile the human edits. A route the
+ * build leaves out (the Claude plan route in the public edition) has nothing
+ * to register, so it is answered with an error whose `code` is `NOT_IN_BUILD`.
  * @param {string} [provider]
+ * @param {'private'|'public'} [edition]
  * @returns {string}
  */
-export function ackText(provider = 'anthropic') {
+export function ackText(provider = 'anthropic', edition = BUILD_EDITION) {
   const id = String(provider || '').trim().toLowerCase()
+  const missing = missingProvider(id, edition)
+  if (missing) throw Object.assign(new RangeError(notInBuild([missing])), { code: 'NOT_IN_BUILD' })
   if (!CONSUMER_OAUTH.includes(id)) {
     throw new TypeError(`no consumer-plan route needs an acknowledgement for "${String(provider || '').slice(0, 32)}"; known: ${CONSUMER_OAUTH.join(', ')}`)
   }
@@ -42,6 +48,28 @@ export function ackText(provider = 'anthropic') {
     'The route registers after the profile reloads. An API-key route needs no acknowledgement.',
     `Terms: ${AUP_URL}`
   ].join('\n')
+}
+
+/**
+ * `dsh-unthrottle ack <provider>`: print the line, answer a route this build
+ * lacks with "not in this build" (exit 1, like bin/login.mjs), and a provider
+ * that needs no acknowledgement with a usage error (exit 2).
+ * @param {string} [provider]
+ * @param {{ edition?: 'private'|'public', log?: (line: string) => void, error?: (line: string) => void }} [options]
+ * @returns {number} the exit code to report
+ */
+export function ackCommand(provider, { edition = BUILD_EDITION, log = console.log, error = console.error } = {}) {
+  try {
+    log(ackText(provider, edition))
+    return 0
+  } catch (failure) {
+    if (failure?.code === 'NOT_IN_BUILD') {
+      error(failure.message)
+      return 1
+    }
+    error(`dsh-unthrottle: ${failure instanceof Error ? failure.message : String(failure)}`)
+    return 2
+  }
 }
 
 /**
@@ -120,15 +148,7 @@ function main(argv) {
     console.log(USAGE)
     return 0
   }
-  if (argv[0] === 'ack') {
-    try {
-      console.log(ackText(argv[1]))
-      return 0
-    } catch (error) {
-      console.error(`dsh-unthrottle: ${error instanceof Error ? error.message : String(error)}`)
-      return 2
-    }
-  }
+  if (argv[0] === 'ack') return ackCommand(argv[1])
   const target = dispatch(argv)
   if (!target) {
     console.error(USAGE)
