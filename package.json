@@ -1,6 +1,6 @@
 {
   "name": "dsh-unthrottle",
-  "version": "1.13.5",
+  "version": "1.14.0",
   "private": false,
   "description": "Unthrottle: every model plan and key you have as native DeepSeek Harness routes, with a failover pool that keeps working when one hits its rate limit.",
   "type": "module",

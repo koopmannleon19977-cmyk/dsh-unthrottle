@@ -163,7 +163,7 @@ export const Config = z.object({
   })),
   ...fullOnly(() => ({
     claudeSecondBreakpoint: z.boolean().default(true)
-      .description('Stamp a fourth prompt-cache breakpoint on the previous user turn so tool loops stay inside Anthropic\'s 20-block lookback. Turned off per account and model once the provider rejects it.')
+      .description('Stamp a fourth prompt-cache breakpoint on the previous user turn so tool loops stay inside Anthropic\'s 20-position lookback. Turned off per account and model once the provider rejects it.')
   })),
   planPrices: z.object({
     ...fullOnly(() => ({ anthropic: z.number().default(0).description('Monthly price of the Claude plan in USD; 0 shows the API value without a ratio.') })),
@@ -737,7 +737,7 @@ planCallsLeft: (account) => {
         onUsage: recordUsage,
         // The fullest plan window each subscription last reported; a spent or
         // rejected status counts as full.
-        planUtilization: (provider) => planUtilizationOf(usage.get(provider)),
+        planUtilization: (provider, model) => planUtilizationOf(usage.get(provider), Date.now(), model),
         // The badge also shows which plan window is the fullest and whether it
         // draws on extra usage, so the adapter reads the whole snapshot.
         planReading: (provider) => usage.get(provider),

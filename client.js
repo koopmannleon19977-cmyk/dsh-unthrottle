@@ -165,6 +165,8 @@ window.__ModuleLoader__.load({
       quotaBack: 'wieder frei um',
       quotaTip: 'Tipp: wähle pool/auto, dann springt Unthrottle beim nächsten Mal selbst auf einen freien Anbieter.',
       quotaPoolTip: 'Gerade ist kein Mitglied frei; der Pool versucht es nach der Pause wieder.',
+      creditEmpty: 'API-Guthaben aufgebraucht',
+      creditEmptyTip: 'Lade das API-Guthaben bei Anthropic auf. Unthrottle probiert die Route nach der Pause von selbst wieder.',
       quotaNearly: 'fast voll:',
       forecastFull: 'voll in ~{n} min',
       rateLine: '1 % ≈ {n} Listenpreis',
@@ -189,12 +191,13 @@ window.__ModuleLoader__.load({
       warmTitlePlain: 'Ein Modell- oder Tool-Wechsel schreibt jetzt ~{n}k Tokens neu (~{n} $ Listenpreis). Läuft ab in {n} min.',
       warmPayback: 'Kontext {n}k: jede Anfrage liest ≈ {n} $ Listenpreis; Kompaktieren zahlt sich nach ≈ {n} Anfragen aus.',
       warmPaybackMeter: 'Kontext {n}k: jede Anfrage liest ≈ {n} $ messungsgewichtet; Kompaktieren zahlt sich nach ≈ {n} Anfragen aus.',
-      secondOn: 'Zweiter Cache-Breakpoint: ~{n}k Tokens in {n} Aufrufen gespart ({n} Brüche jenseits 20 Blöcke)',
+      secondOn: 'Zweiter Cache-Breakpoint: ~{n}k Tokens in {n} Aufrufen gespart ({n} Brüche jenseits 20 Positionen)',
       secondOffRejected: 'Zweiter Cache-Breakpoint: vom Anbieter abgelehnt',
       secondOffConfig: 'Zweiter Cache-Breakpoint: in der Konfiguration aus',
       secondLookback: 'Cache-Lookback überschritten: {n} Brüche',
-      secondHint: 'Ein vierter Marker auf dem vorigen Nutzerblock hält Tool-Schleifen innerhalb der 20-Blöcke-Rückwärtssuche; lehnt der Anbieter ihn ab, schaltet Unthrottle ihn für Konto und Modell ab.',
-      break_lookback: 'Cache-Lookback überschritten (>20 Blöcke)',
+      secondHint: 'Ein vierter Marker auf dem vorigen Nutzerblock hält Tool-Schleifen innerhalb der 20-Positionen-Rückwärtssuche; lehnt der Anbieter ihn ab, schaltet Unthrottle ihn für Konto und Modell ab.',
+      break_lookback: 'Cache-Lookback überschritten: {n} Positionen ({n} Blöcke)',
+      breakLookbackUnknown: 'Cache-Lookback unklar: {n} Blöcke, {n} Positionen',
       decimalSep: ',',
       turnPlanShareHint: 'Anteil am Plan-Fenster, den die Aufrufe dieser Runde verbraucht haben, geschätzt aus dem gelernten Kurs.',
       turnBudgetHint: 'So viel ihres Plan-Budgets hat diese Session oder dieser Aufrufzweck im Fenster schon verbraucht.',
@@ -365,6 +368,8 @@ window.__ModuleLoader__.load({
       quotaBack: 'back at',
       quotaTip: 'Tip: pick pool/auto and Unthrottle moves to a free provider by itself next time.',
       quotaPoolTip: 'No member is free right now; the pool tries again after the pause.',
+      creditEmpty: 'API credit balance is empty',
+      creditEmptyTip: 'Top up the API credit balance at Anthropic. Unthrottle tries the route again by itself after the pause.',
       quotaNearly: 'nearly full:',
       forecastFull: 'full in ~{n} min',
       rateLine: '1 % ≈ {n} list price',
@@ -389,12 +394,13 @@ window.__ModuleLoader__.load({
       warmTitlePlain: 'A model or tool switch now rewrites ~{n}k tokens (~${n} list). Expires in {n} min.',
       warmPayback: 'Context {n}k: each request reads ≈ ${n} list; compacting pays back after ≈ {n} requests.',
       warmPaybackMeter: 'Context {n}k: each request reads ≈ ${n} meter-weighted; compacting pays back after ≈ {n} requests.',
-      secondOn: 'Second cache breakpoint: ~{n}k tokens saved in {n} requests ({n} breaks beyond 20 blocks)',
+      secondOn: 'Second cache breakpoint: ~{n}k tokens saved in {n} requests ({n} breaks beyond 20 positions)',
       secondOffRejected: 'Second cache breakpoint: provider rejected it',
       secondOffConfig: 'Second cache breakpoint: off in the config',
       secondLookback: 'Cache lookback exceeded: {n} breaks',
-      secondHint: 'A fourth marker on the previous user block keeps tool loops inside the 20-block lookback; when the provider rejects it, Unthrottle turns it off for that account and model.',
-      break_lookback: 'cache lookback exceeded (>20 blocks)',
+      secondHint: 'A fourth marker on the previous user block keeps tool loops inside the 20-position lookback; when the provider rejects it, Unthrottle turns it off for that account and model.',
+      break_lookback: 'cache lookback exceeded: {n} positions ({n} blocks)',
+      breakLookbackUnknown: 'lookback unknown: {n} blocks, {n} positions',
       decimalSep: '.',
       turnPlanShareHint: 'Share of the plan window the calls of this turn used, estimated from the learned rate.',
       turnBudgetHint: 'How much of its plan budget this session or call purpose has used in the window.',
@@ -702,7 +708,7 @@ window.__ModuleLoader__.load({
     }
 
     const REPORT_API = '/api/unthrottle/client-report'
-    const VERSION = '1.13.5'
+    const VERSION = '1.14.0'
 
     /** Prop names only, never values: what DSH hands a slot is the question, not its content. */
     function shapeOf(props) {
@@ -1436,7 +1442,7 @@ window.__ModuleLoader__.load({
         entry.overage ? h('span', { className: 'ut-warn' }, t('quotaOverage')) : null,
         forecast !== undefined ? h('span', { className: 'ut-warn' }, fill(t('forecastFull'), Math.round(forecast))) : null,
         ...windows.map(window => h('div', { className: 'ut-window', key: window.window },
-          h('span', { className: 'ut-meta' }, `${window.window} · ${Math.round(window.utilization * 100)} %`),
+          h('span', { className: 'ut-meta' }, `${window.label || window.window} · ${Math.round(window.utilization * 100)} %`),
           h('div', { className: 'ut-bar', 'data-warn': window.utilization >= 0.9 ? '1' : '0' },
             h('span', { style: { width: `${Math.min(100, Math.max(0, window.utilization * 100))}%` } })),
           rateLine((entry.rates || []).find(rate => rate.window === window.window), t))),
@@ -1514,7 +1520,16 @@ window.__ModuleLoader__.load({
         if (!event) return null
         const where = event.kind === 'system'
           ? `${fill(t('breakSystem'), (event.index ?? 0) + 1)}${event.section ? ` · ${event.section}` : ''}`
-          : event.kind === 'message' ? fill(t('breakMessage'), (event.index ?? 0) + 1) : t(`break_${event.kind}`)
+          : event.kind === 'message'
+            ? fill(t('breakMessage'), (event.index ?? 0) + 1)
+            // The plan route's lookback rule is not documented: a confirmed break
+            // names the position count the docs give with the block count beside it,
+            // and a break only the block rule claims names both as an open question.
+            : event.kind === 'lookback'
+              ? fillAll(t('break_lookback'), [event.positions ?? event.blocks ?? 0, event.blocks ?? 0])
+              : event.kind === 'lookback-unknown'
+                ? fillAll(t('breakLookbackUnknown'), [event.blocks ?? 0, event.positions ?? 0])
+                : t(`break_${event.kind}`)
         const when = new Date(event.at).toLocaleTimeString()
         return h('div', { className: 'ut-row', key: `${provider}-break`, title: t('breakHint') },
           h('span', { className: 'ut-sub' }, `${t('breakLast')} ${when}: ${where} · ${fill(t('breakCost'), Math.round(event.rewrittenTokens / 1000))}`))
@@ -1708,15 +1723,21 @@ window.__ModuleLoader__.load({
         ? entries
         : entries.filter(entry => relevant.has(entry.provider))
       if (props && props.seat === 'panel' && spent.length === 0) return null
+      // A credit member whose prepaid balance ran out is cooling under its own reason.
+      // The DSH owner only carries the code QUOTA, so the status names the cause.
+      // A pool reads its own members, a directly selected route reads its own cooling.
+      const creditEmpty = props && props.seat !== 'panel' && ((status && status.pools) || [])
+        .filter(pool => provider !== 'pool' || !selection.poolId || pool.id === selection.poolId)
+        .some(pool => (pool.members || []).some(member => (provider === 'pool' || member.provider === provider) && member.coolingReason === 'CREDIT_EMPTY' && member.coolingS > 0))
       return h('div', { className: 'ut-quota-notice', role: 'alert' },
         h('div', { className: 'ut-row' },
-          h('strong', null, t('quotaSpent')),
+          h('strong', null, t(creditEmpty ? 'creditEmpty' : 'quotaSpent')),
           h('span', { className: 'ut-sub' }, props && props.seat === 'panel'
             ? spent.map(entry => entry.provider).join(', ')
             : provider === 'pool' ? t('quotaPoolAll') : provider || '')),
         ...spent.map(entry => h('div', { key: entry.provider, className: 'ut-sub' },
           `${entry.provider}: ${Math.round(entry.utilization * 100)} % ${entry.window || ''}${entry.resetAt ? ` · ${t('quotaBack')} ${new Date(entry.resetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}`)),
-        h('div', { className: 'ut-sub' }, provider === 'pool' ? t('quotaPoolTip') : t('quotaTip')),
+        h('div', { className: 'ut-sub' }, creditEmpty ? t('creditEmptyTip') : provider === 'pool' ? t('quotaPoolTip') : t('quotaTip')),
         typeof dismiss === 'function' ? h('button', { className: 'ut-btn', type: 'button', onClick: () => dismiss() }, t('close')) : null)
     }
 
