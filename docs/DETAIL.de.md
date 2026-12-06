@@ -36,7 +36,7 @@ gewöhnliche Harness-Routen.
    die es wiederverwenden können (`reasoningDrop` markiert einen
    Turn ohne es). Eine angekündigte Anbieter-Störung (`statusFeeds`,
    standardmäßig aus) sortiert nur die Mitglieder innerhalb einer Gruppe um;
-   ein API-Mitglied an seinem Monatslimit bleibt hinten, eine Sitzung an einem Mitglied, das die Störung nennt, wechselt zu einem anderen, und ein echter Fehler weicht weiter aus.
+   ein API-Mitglied an seinem Monatslimit bleibt hinten, eine Sitzung an einem Mitglied, das die Störung nennt, wechselt zu einem Mitglied, das die Meldung milder oder gar nicht nennt; sie bleibt, wenn kein anderes Mitglied milder genannt ist (ein Pool aus einem Mitglied, oder alle gleich schwer genannt) oder wenn die erste Wahl das Thinking der Unterhaltung nicht wiederverwenden kann, und ein echter Fehler weicht weiter aus.
 5. Das Turn-Protokoll hält Route, Mitglied und Ausweichversuche je Sitzung fest, für die Markierung unter der Antwort.
 
 ## Anbieter-Deskriptoren

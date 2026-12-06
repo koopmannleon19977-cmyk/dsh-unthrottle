@@ -12,7 +12,7 @@ local servers are added through provider descriptors.
 
 ![Unthrottle cockpit: one tile per provider with its route state, and a failover pool of two local test servers](docs/cockpit.png)
 
-Status: `1.13.4`, public edition. It ships the BYOK hub, the pool route and the
+Status: `1.13.5`, public edition. It ships the BYOK hub, the pool route and the
 Grok, ChatGPT-plan and Antigravity subscription routes. The Claude subscription
 route and its Claude Code identity are not part of this build: Claude models run
 through the `anthropic` descriptor with an `ANTHROPIC_API_KEY`. The full edition
@@ -60,7 +60,7 @@ adds the Claude subscription route and documents its live checks.
   A pool sets `routing` to `balanced` (default), `fastest`, `cheapest`,
   `quota` or `cheapest-adequate`; `cheapest` has no cost signal wired yet. A
   conversation sticks to the member that served it last (60 min, at most 500
-  sessions) unless that member is cooling, is an API member after its pool reached `monthlyCapUsd`, or is named by an announced incident (`statusFeeds`). See
+  sessions) unless that member is cooling, is an API member after its pool reached `monthlyCapUsd`, or is named by an announced incident more severely than another member (`statusFeeds`; see Announced incidents). See
   [Pool (failover)](#pool-failover).
 - **Multi-account.** `login <provider> --account <name>` stores another grant
   per provider; `accounts` lists them and `switch` activates one. The cockpit
@@ -114,12 +114,13 @@ adds the Claude subscription route and documents its live checks.
   rate-limit headers are per-minute budgets), so the setting changes nothing
   here. A session keeps its member unless that member is cooling, is an API
   member after its pool reached `monthlyCapUsd`, or is named by an announced
-  incident (`statusFeeds`).
+  incident more severely than another member (`statusFeeds`; see Announced
+  incidents).
 - **Announced incidents (opt-in).** With `statusFeeds.enabled` the plugin polls
   the Statuspage summaries of Anthropic, OpenAI and xAI (JSON only, one GET per
   source and interval) and tries a member whose model family an open major or
   critical incident, or a broken API component, names last: outage behind
-  degraded behind the rest, within the tier the plan rules leave (an API member at its monthly cap stays behind the rest). A session pinned to a member that an incident names moves to another one, since Cache-safe switches never hold a session in this build. Consumer
+  degraded behind the rest, within the tier the plan rules leave (an API member at its monthly cap stays behind the rest). A session pinned to a member that an incident names moves to a member the feed names less severely or not at all. It stays when no other member is milder (a one-member pool, or every member named as severely) or when the conversation carries signed thinking that member cannot replay, because a first choice that cannot replay it is never moved. Cache-safe switches never hold a session in this build. Consumer
   components such as ChatGPT Desktop count for no model. A status page lags the
   outage it reports, so this only reorders; a real error still fails over, and a
   page that cannot be read changes nothing.
@@ -776,32 +777,17 @@ lib/providers/openai.js       Responses API via ChatGPT plan (preview contract, 
 lib/providers/antigravity.js  Cloud Code Assist (Gemini-only, thoughtSignature replay, parallel tool merge, TOS block flag)
 lib/cockpit/                  status snapshot, ROI ledger and prices, turn ledger, sign-in route, provider actions, client reports, Web UI (lib/cockpit/ui, built into client.js)
 bin/                          status, accounts, sign-in, live catalog test, doctor, migrate, smoke probes, provider registry, pool status
-scripts/                      build-client, build-public, ui-check (throwaway DSH home), fake-llm and fake-openai-auth servers, typecheck, coverage
-test/                         node:test suites
 ```
 
-`scripts/` and `test/` live in the maintainer's checkout only: neither the npm
-package nor the public repository ships them, so the ui-check and test commands
-below run there and not from an installed package.
+The build scripts and the test suite are not part of this package or the public clone; they live in the repository this package is built from.
 
 ## DSH 0.2.3
 
 DSH 0.2.3 moves the tool registries and raises its own Node floor to
-`^24.22.3 || >=26.13.1`. Check the plugin against that build without touching
-the installed app or the real profile:
-
-```powershell
-pwsh -NoProfile -File scripts/ui-check.ps1 `
-  -DshCli <path to node_modules\@deepseek-ai\dsh\lib\bin.js> `
-  -Node <path to node.exe>
-```
-
-The script boots a throwaway `DSH_HOME` of its own for such a build, refuses the
-real one, reads the target package's `engines.node` and refuses to boot on an
-older Node. The ui-check run on 2026-12-01 against `0.2.3-alpha.3` with Node
+`^24.22.3 || >=26.13.1`. The maintainers check the plugin against that build with a UI check in the repository this package is built from: it boots a throwaway `DSH_HOME`, refuses the real one and refuses to boot on an older Node, and it is not shipped here. The ui-check run on 2026-12-01 against `0.2.3-alpha.3` with Node
 24.23.0 was green: the plugin loads, the pool fails over, the quota notice and
 the ROI card show, `unthrottle_status` reaches the model and the page reports no
-errors. The same script on the installed rc.5 gave the same result. The run
+errors. The same check on the installed rc.5 gave the same result. The run
 covers the CLI web host, not the alpha.3 Electron app. Tool registration is
 honest too: `unthrottle_status` needs the host's `tools.register`, and a host
 that exposes no such hook no longer looks healthy. The cockpit action result
@@ -810,31 +796,9 @@ carries `selfcheck.host.problems: ["tool-not-registered"]` and the log one
 
 ## Tests
 
-```powershell
-npm test
-```
-
-Offline suites cover SSE framing, idle/fetch timeouts, secret redaction, tool
-name/schema sanitization, all four provider protocols, prefix-bound thinking
-replay, mid-conversation system messages (including the `<system-reminder>`
-fallback), per-route image limits, cache TTL, surrogate removal, the
-record backend under the harness lock (including a second process), grant
-refresh races, legacy migration and the exact harness `LlmError`/`retryPolicy`
-contracts. The ChatGPT-plan suite covers the authorize request, the host id, a
-real RS256 ID-token check against a generated JWKS, the code exchange with the
-issued client id and resource, the preview request body, the `subscription_sharing_*`
-mapping, the `additional_tools` fallback and the refresh that keeps the id token.
-The endpoint tests cover the loopback-only override (a remote value is ignored,
-unset means the real origins), and the fake auth/API server is exercised through
-the real validator and in the ui-check. The hub suite covers the YAML subset
-reader, descriptor and registry validation,
-the four protocol modules (request shaping, tool-result ordering, images, SSE
-translation, usage, finish reasons and catalog fallbacks), the hub adapter
-(route selection, BYOK/OAuth credential resolution, the subscription-transport
-bridge with 401 refresh and block recording, model metadata, LlmError
-translation), the preset policy classes and the `providers.mjs` exit codes. No
-network; `yaml` is resolved from the installed DSH profile for the record-file
-tests and they skip without it.
+The test suite, the coverage gate, the type check and the UI check are not part
+of this package or the public clone; they live in the repository this package is
+built from, and no test command runs from an installed package.
 
 ## Limits
 
@@ -896,7 +860,8 @@ tests and they skip without it.
   downscales to 1568 px and 5 MB per image, 2576 px on Claude 4.7+/5.x. An
   image that carries its own bytes is replaced only when the route documents a
   per-image ceiling (Claude 10 MB base64, Mistral 10 MB, xAI 25 MiB; a route
-  that documents none is bounded by its request budget alone). Per request the
+  that documents none is bounded by its request budget alone). xAI also
+  documents a minimum size, 8 px per side and 512 px in total. Per request the
   documented ceilings apply: Anthropic 8000 px and 128 MB of base64 (100
   images, 600 above a 200k-token window, 3000 px above 20 images), Google and
   Antigravity 20 MB and 3600 images, Groq 3 images and 20 MB, Mistral 8 images
@@ -904,7 +869,7 @@ tests and they skip without it.
   1 MB of every request budget is kept for the prompt text, images a route
   serializes as text (such as the screenshots in a tool message on a chat wire)
   count towards neither the image count nor the byte budget, and every pool
-  member hydrates the request with its own limits. An image over a limit
+  member hydrates the request with its own limits. An image outside a limit
   becomes a short text placeholder instead of a rejected request
   (`lib/adapter.js` `IMAGE_POLICIES`).
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-unthrottle",
-  "version": "1.13.4",
+  "version": "1.13.5",
   "private": false,
   "description": "Unthrottle: every model plan and key you have as native DeepSeek Harness routes, with a failover pool that keeps working when one hits its rate limit.",
   "type": "module",
@@ -79,13 +79,6 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node scripts/temp-hygiene.mjs",
-    "check": "node scripts/build-client.mjs --check && node --check client.js && node scripts/temp-hygiene.mjs",
-    "build:client": "node scripts/build-client.mjs",
-    "coverage": "node scripts/coverage-check.mjs",
-    "typecheck": "pwsh -NoProfile -File scripts/typecheck.ps1",
-    "build:public": "node scripts/build-public.mjs",
-    "pack:public": "node scripts/build-public.mjs && npm pack ./dist/public --pack-destination dist",
     "smoke": "node bin/smoke.mjs",
     "login": "node bin/login.mjs",
     "providers": "node bin/providers.mjs"

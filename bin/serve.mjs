@@ -106,14 +106,17 @@ async function flushMeter(meter) {
  * @param {{ close: () => Promise<void> }} serve
  * @param {{ flush: () => Promise<void> }|undefined} meter
  * @param {(code: number) => void} [exit]
+ * @param {Promise<void>} [firstFlush] the first write, started by the caller that
+ *   must wait for it (a second signal); it starts here when omitted
  */
-export async function shutdown(serve, meter, exit = (code) => process.exit(code)) {
-  await flushMeter(meter)
+export async function shutdown(serve, meter, exit = (code) => process.exit(code), firstFlush = flushMeter(meter)) {
+  await firstFlush
   await serve.close()
-  // A request that is still running finishes inside the close: its usage chunk
-  // books a ledger entry through onUsage and its plan reading books an interval.
-  // The flush above wrote what was pending when it started, and the meter's
-  // timers are unref'd, so an exit here drops both.
+  // A request that is still running finishes inside the close, which waits for
+  // the aborted handlers (bounded): its usage chunk books a ledger entry through
+  // onUsage and its plan reading books an interval. The flush above wrote what
+  // was pending when it started, and the meter's timers are unref'd, so an exit
+  // here drops both.
   await flushMeter(meter)
   exit(0)
 }
@@ -213,7 +216,8 @@ export function parseArgs(argv) {
  * @param {readonly string[]} argv
  * @param {{ log: (...args: any[]) => void, error: (...args: any[]) => void }} [io]
  * @param {{ buildHub?: Function, loadRegistry?: Function, openCredentials?: Function, buildServeHub?: Function,
- *   keyPath?: string, pingMs?: number, onListening?: Function }} [deps] injected by tests
+ *   keyPath?: string, pingMs?: number, onListening?: Function,
+ *   signals?: { on: (signal: string, listener: () => void) => any }, exit?: (code: number) => void }} [deps] injected by tests
  * @returns {Promise<number>}
  */
 export async function main(argv, io = console, deps = {}) {
@@ -315,8 +319,24 @@ export async function main(argv, io = console, deps = {}) {
     io.error(`serve: cannot listen on ${options.host}:${options.port}: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
+  const exit = deps.exit || ((code) => process.exit(code))
+  const signals = deps.signals || process
+  /** @type {Promise<void>|undefined} the first shutdown's meter write */
+  let firstFlush
   for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, () => { void shutdown(serve, meter) })
+    signals.on(signal, () => {
+      if (firstFlush) {
+        // The first shutdown is writing the meter, or already wrote it and is
+        // waiting for the running handlers. A second signal is the user telling
+        // that grace to stop, so skip the wait and do not start a shutdown that
+        // waits again. It still lets the first write finish: process.exit would
+        // cut it off and lose the entries it is writing.
+        void firstFlush.then(() => exit(0))
+        return
+      }
+      firstFlush = flushMeter(meter)
+      void shutdown(serve, meter, exit, firstFlush)
+    })
   }
   return 0
 }

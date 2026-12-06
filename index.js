@@ -123,7 +123,7 @@ export const Config = z.object({
     cacheSafe: z.boolean().default(true)
       .description(FULL
         ? 'Inside a tool loop keep the session on the member whose prompt cache is warm, although its plan is nearly spent; a rate limit still fails over.'
-        : 'No effect in this edition: no route reports a plan as almost spent. A session keeps its member unless that member is cooling, is an API member past the monthly cap, or is named by an announced incident (statusFeeds).'),
+        : 'No effect in this edition: no route reports a plan as almost spent. A session keeps its member unless that member is cooling, is an API member past the monthly cap, or is named by an announced incident more severely than another member (statusFeeds; README, Announced incidents).'),
     halfJson: z.union([z.const('off'), z.const('read-only'), z.const('all')]).default('read-only')
       .description('A cut inside a tool call\'s JSON: read-only closes or regenerates calls of read-only tools only, all of every tool, off never; the step then ends with the call whole.'),
     rescueBudgetShare: z.number().default(0.01)
@@ -1014,8 +1014,9 @@ planCallsLeft: (account) => {
     reachable,
     selection: lastSelection,
     usage,
-    // A standard rate-limit window gets no rate (the learner drops it), so the
-    // public cockpit would show "learning" for ever; it shows the window alone.
+    // The learner answers nothing for a standard rate-limit window, so the
+    // cockpit shows that window alone; the public edition shows no plan rate at
+    // all, because it serves no Claude plan window that could be learned.
     planRates: FULL ? (account) => planRates.estimate(account, usage.get(account)) : undefined,
     ledger: () => ledger.summary(),
     budgets: () => budgetBook.status(),

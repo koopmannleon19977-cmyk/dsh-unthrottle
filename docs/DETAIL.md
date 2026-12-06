@@ -33,7 +33,7 @@ subscriptions and API keys a user already pays for into ordinary harness routes.
    members that can replay it first (`reasoningDrop` marks a turn served without
    it). An announced provider incident
    (`statusFeeds`, off by default) only reorders the members inside one group;
-   an API member at its monthly cap stays behind the rest, a session pinned to a member that an incident names moves to another one, and a real error still fails over.
+   an API member at its monthly cap stays behind the rest, a session pinned to a member that an incident names moves to a member the feed names less severely or not at all; it stays when no other member is milder (a one-member pool, or every member named as severely) or when the first choice cannot replay the thinking the conversation carries, and a real error still fails over.
 5. The turn ledger records route, member and failovers per session for the turn tag under the answer.
 
 ## Provider descriptors
